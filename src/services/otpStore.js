@@ -1,0 +1,137 @@
+/**
+ * OTP store — Redis first (TTL + rate limits), Prisma audit optional.
+ */
+
+const crypto = require('crypto');
+const config = require('../config');
+const redis = require('../config/redis');
+const prisma = require('../config/db');
+const { generateOtp, testPhoneCode } = require('../utils/otp');
+const smsService = require('./smsService');
+const queue = require('../lib/queue');
+
+const OTP_TTL_SEC = () => config.otp.expiryMinutes * 60;
+const SEND_LIMIT = 5; // per window
+const SEND_WINDOW_SEC = 15 * 60;
+const VERIFY_MAX_ATTEMPTS = 5;
+
+async function saveAndSend(phone, role = 'CUSTOMER') {
+  const rlKey = `otp:rl:${phone}`;
+  const sends = await redis.incr(rlKey, SEND_WINDOW_SEC);
+  if (sends > SEND_LIMIT) {
+    const wait = await redis.ttl(rlKey);
+    const err = new Error(`Too many OTP requests. Try again in ${Math.max(wait, 1)}s`);
+    err.status = 429;
+    throw err;
+  }
+
+  const code = generateOtp(phone);
+  const isTestPhone = !!testPhoneCode(phone);
+  // Only a hash is stored anywhere — a leaked Redis dump or DB backup cannot be used to log in
+  const payload = {
+    codeHash: hashCode(phone, code),
+    role,
+    createdAt: new Date().toISOString(),
+  };
+
+  await redis.setJson(`otp:${phone}`, payload, OTP_TTL_SEC());
+  // A fresh code gets fresh attempts (sends are already capped above)
+  await redis.del(`otp:attempts:${phone}`);
+
+  // Audit row (hashed code) — never used to verify
+  try {
+    await prisma.otpCode.create({
+      data: {
+        phone,
+        code: payload.codeHash,
+        expiresAt: new Date(Date.now() + OTP_TTL_SEC() * 1000),
+      },
+    });
+  } catch (e) {
+    console.warn('[otpStore] prisma write skipped:', e.message);
+  }
+
+  if (!isTestPhone) {
+    try {
+      // Handed to the worker so a slow SMS provider never holds the login request
+      await queue.enqueue('sms.otp', { phone, sealed: seal(code), expiresAt: Date.now() + OTP_TTL_SEC() * 1000 });
+    } catch (e) {
+      console.error('[otpStore] could not queue SMS:', e.message);
+      if (!config.otp.devMode) {
+        await redis.del(`otp:${phone}`);
+        const err = new Error('Could not send OTP right now. Please try again.');
+        err.status = 503;
+        throw err;
+      }
+    }
+  }
+
+  return {
+    phone,
+    expiresInMinutes: config.otp.expiryMinutes,
+    ...(config.otp.devMode ? { otp: code, hint: 'OTP_DEV_MODE enabled · stored in Redis' } : {}),
+  };
+}
+
+async function verify(phone, code) {
+  const attemptsKey = `otp:attempts:${phone}`;
+  const attempts = await redis.incr(attemptsKey, OTP_TTL_SEC());
+  if (attempts > VERIFY_MAX_ATTEMPTS) {
+    const err = new Error('Too many invalid OTP attempts. Request a new code.');
+    err.status = 429;
+    throw err;
+  }
+
+  // Only the latest code sent to this number is valid, and only from Redis (no database fallback)
+  const stored = await redis.getJson(`otp:${phone}`);
+  if (!stored?.codeHash || !safeEqual(stored.codeHash, hashCode(phone, code))) {
+    const err = new Error('Invalid or expired OTP');
+    err.status = 400;
+    throw err;
+  }
+
+  await redis.del(`otp:${phone}`);
+  await redis.del(attemptsKey);
+  prisma.otpCode
+    .updateMany({ where: { phone, code: stored.codeHash, verified: false }, data: { verified: true } })
+    .catch(() => {});
+  return { ok: true, role: stored.role };
+}
+
+/**
+ * The queued SMS job must carry the code, but plain codes never sit in Redis:
+ * AES-256-GCM with a key derived from JWT_SECRET (shared by API and worker).
+ */
+const sealKey = () => crypto.createHash('sha256').update(`otp-sms:${config.jwt.secret}`).digest();
+
+function seal(code) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', sealKey(), iv);
+  const data = Buffer.concat([c.update(String(code), 'utf8'), c.final()]);
+  return [iv, c.getAuthTag(), data].map((b) => b.toString('base64url')).join('.');
+}
+
+function unseal(sealed) {
+  const [iv, tag, data] = String(sealed).split('.').map((s) => Buffer.from(s, 'base64url'));
+  const d = crypto.createDecipheriv('aes-256-gcm', sealKey(), iv);
+  d.setAuthTag(tag);
+  return Buffer.concat([d.update(data), d.final()]).toString('utf8');
+}
+
+queue.define('sms.otp', async ({ phone, sealed, expiresAt }) => {
+  // A code that expired while queued is useless; the user will ask for a new one
+  if (expiresAt && Date.now() > expiresAt) return;
+  await smsService.sendOtp(phone, unseal(sealed));
+});
+
+function hashCode(phone, code) {
+  return crypto.createHmac('sha256', config.jwt.secret).update(`${phone}:${String(code).trim()}`).digest('hex');
+}
+
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+module.exports = { saveAndSend, verify, seal, unseal, SEND_LIMIT, VERIFY_MAX_ATTEMPTS };

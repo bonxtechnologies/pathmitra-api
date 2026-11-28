@@ -1,0 +1,1029 @@
+// Path Mitra India — PostgreSQL schema
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  DRIVER
+  ADMIN
+  SUPER_ADMIN
+}
+
+enum RideType {
+  CITY_RIDE
+  MULTI_CITY
+  PARCEL
+}
+
+enum RideStatus {
+  REQUESTED
+  SEARCHING
+  ASSIGNED
+  DRIVER_ARRIVING
+  ARRIVED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum KycStatus {
+  PENDING
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  REUPLOAD_REQUIRED
+}
+
+/** Passenger self-declared gender — used for women-only route trips */
+enum Gender {
+  UNSPECIFIED
+  FEMALE
+  MALE
+  OTHER
+}
+
+enum WalletTxnType {
+  TOPUP
+  RIDE_DEBIT
+  RIDE_CREDIT
+  REFUND
+  PROMO_CREDIT
+  ADMIN_ADJUSTMENT
+  COMMISSION
+  EARNING
+  WITHDRAWAL
+  CASH_COLLECTED
+  /// Taken back from the partner when a ride refund is charged to them
+  REFUND_RECOVERY
+  /// Our commission on one ride given back to the partner
+  COMMISSION_WAIVER
+}
+
+enum WithdrawalStatus {
+  PENDING
+  PAID
+  REJECTED
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  REFUNDED
+}
+
+enum ComplaintStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+model User {
+  id           String    @id @default(uuid())
+  phone        String    @unique
+  email        String?   @unique
+  name         String?
+  role         Role      @default(CUSTOMER)
+  isActive     Boolean   @default(true)
+  avatarUrl    String?
+  fcmToken     String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  customer     Customer?
+  driver       Driver?
+  admin        AdminUser?
+  wallet       Wallet?
+  otps         OtpCode[]
+  complaints   Complaint[] @relation("ComplaintUser")
+  notifications Notification[]
+  auditLogs    AuditLog[]
+  adminSessions AdminSession[]
+  deviceSessions DeviceSession[]
+  incidents    Incident[]  @relation("IncidentRaisedBy")
+  emergencyContacts EmergencyContact[]
+}
+
+// ---------- Money integrity ----------
+
+/// Double-entry book. Every wallet change posts one balanced journal inside the same transaction;
+/// ride settlement and payouts post their own. Entries of a journal always sum to zero.
+model LedgerJournal {
+  id          String        @id @default(uuid())
+  /// Idempotency key, e.g. WTX:<walletTxnId>, RIDE_SETTLE:<rideId>, WD_PAID:<withdrawalId>
+  reference   String        @unique
+  kind        String
+  rideId      String?
+  walletTxnId String?       @unique
+  memo        String?
+  createdAt   DateTime      @default(now())
+  entries     LedgerEntry[]
+
+  @@index([kind, createdAt])
+  @@index([rideId])
+}
+
+model LedgerEntry {
+  id        String        @id @default(uuid())
+  journalId String
+  /// WALLET:<walletId> or a platform account (RAZORPAY_CLEARING, COMMISSION_REVENUE, …)
+  account   String
+  /// Debit positive, credit negative
+  amount    Float
+  createdAt DateTime      @default(now())
+  journal   LedgerJournal @relation(fields: [journalId], references: [id], onDelete: Cascade)
+
+  @@index([account, createdAt])
+  @@index([journalId])
+}
+
+/// Transactional outbox: written in the same transaction as the change, delivered by the worker
+model OutboxEvent {
+  id          String    @id @default(uuid())
+  type        String
+  payload     Json
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now())
+  lockedUntil DateTime?
+  sentAt      DateTime?
+  deadAt      DateTime?
+  lastError   String?
+  createdAt   DateTime  @default(now())
+
+  @@index([sentAt, availableAt])
+  @@index([createdAt])
+}
+
+/// Nightly check of Razorpay against payments, wallets and the ledger
+model ReconciliationRun {
+  id         String    @id @default(uuid())
+  /// Business day checked (YYYY-MM-DD, India time)
+  day        String
+  /// RUNNING | OK | MISMATCH | ERROR
+  status     String
+  trigger    String    @default("SCHEDULE")
+  checked    Int       @default(0)
+  issueCount Int       @default(0)
+  issues     Json?
+  totals     Json?
+  error      String?
+  startedBy  String?
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+
+  @@index([day])
+  @@index([startedAt])
+}
+
+/// One signed-in passenger / partner app install. Only hashes of refresh tokens are stored.
+model DeviceSession {
+  id            String    @id @default(uuid())
+  userId        String
+  app           String    // CUSTOMER | DRIVER
+  deviceName    String?
+  platform      String?
+  ip            String?
+  refreshHash   String
+  prevHash      String?
+  createdAt     DateTime  @default(now())
+  lastUsedAt    DateTime  @default(now())
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model OtpCode {
+  id        String   @id @default(uuid())
+  userId    String?
+  phone     String
+  code      String
+  expiresAt DateTime
+  verified  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  user      User?    @relation(fields: [userId], references: [id])
+
+  @@index([phone, code])
+}
+
+model Customer {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  city      String?
+  gender    Gender   @default(UNSPECIFIED)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id])
+  rides     Ride[]   @relation("CustomerRides")
+  ratings   Rating[]
+  routeBookings RouteBooking[]
+  corridorIntents  CorridorIntent[]
+  corridorRequests CorridorRequest[]
+}
+
+model Driver {
+  id              String    @id @default(uuid())
+  userId          String    @unique
+  isOnline        Boolean   @default(false)
+  kycStatus       KycStatus @default(PENDING)
+  kycRemarks      String?
+  currentLat      Float?
+  currentLng      Float?
+  lastLocationAt  DateTime?
+  bankAccountName String?
+  bankAccountNo   String?
+  bankIfsc        String?
+  city            String?
+  /// Last time the partner submitted KYC for review (for turnaround reports)
+  kycSubmittedAt  DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  user            User      @relation(fields: [userId], references: [id])
+  vehicles        Vehicle[]
+  kycDocuments    KycDocument[]
+  rides           Ride[]    @relation("DriverRides")
+  earnings        WalletTransaction[]
+  withdrawals     WithdrawalRequest[]
+  bankAccounts    DriverBankAccount[]
+  routeTrips      RouteTrip[]
+  routeSchedules  RouteSchedule[]
+  corridorRequests CorridorRequest[]
+
+  @@index([isOnline, kycStatus])
+  @@index([currentLat, currentLng])
+  @@index([city])
+}
+
+/// Payout accounts. Holder name always equals the driver's registered (govt ID) name.
+/// The primary account is mirrored onto Driver.bankAccount* for KYC/admin views.
+model DriverBankAccount {
+  id          String   @id @default(uuid())
+  driverId    String
+  accountName String
+  accountNo   String
+  ifsc        String
+  isPrimary   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  driver      Driver   @relation(fields: [driverId], references: [id])
+
+  @@unique([driverId, accountNo])
+  @@index([driverId])
+}
+
+/// SUPER_ADMIN (Owner) can do everything; ADMIN can only do what `permissions` lists.
+model AdminUser {
+  id          String   @id @default(uuid())
+  userId      String   @unique
+  permissions String[] @default([])
+  /// Allowed cities/states. Empty = all areas (area limits are not enforced yet).
+  regions     String[] @default([])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  user        User     @relation(fields: [userId], references: [id])
+}
+
+/// One admin panel login. Revoking it signs that device out immediately.
+model AdminSession {
+  id         String    @id @default(uuid())
+  userId     String
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime  @default(now())
+  lastSeenAt DateTime  @default(now())
+  revokedAt  DateTime?
+  revokedBy  String?
+  user       User      @relation(fields: [userId], references: [id])
+
+  @@index([userId, revokedAt])
+}
+
+enum ApprovalStatus {
+  PENDING
+  EXECUTED
+  REJECTED
+  FAILED
+  CANCELLED
+}
+
+/// Second-admin approval for risky actions requested by non-owner admins
+model ApprovalRequest {
+  id           String         @id @default(uuid())
+  action       String
+  summary      String
+  payload      Json
+  reason       String?
+  permission   String
+  status       ApprovalStatus @default(PENDING)
+  requestedBy  String
+  decidedBy    String?
+  decidedAt    DateTime?
+  decisionNote String?
+  result       Json?
+  error        String?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  @@index([status, createdAt])
+  @@index([requestedBy])
+}
+
+model VehicleCategory {
+  id               String    @id @default(uuid())
+  name             String    @unique
+  slug             String    @unique
+  description      String?
+  iconUrl          String?
+  /// City ride: per km, never below minFare
+  minFare          Float     @default(0)
+  perKmRate        Float     @default(0)
+  /// Waiting at pickup: free minutes, then ₹ per minute (paid to the partner)
+  waitFreeMin      Int       @default(3)
+  waitPerMin       Float     @default(0)
+  /// Other city: [{ upToKm, fare }] ascending — the first slab that covers the distance applies
+  outstationSlabs  Json      @default("[]")
+  parcelMinFare    Float     @default(0)
+  parcelPerKm      Float     @default(0)
+  commissionPct    Float     @default(0)
+  isActive         Boolean   @default(true)
+  sortOrder        Int       @default(0)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  vehicles         Vehicle[]
+  rides            Ride[]
+  commissionAudits CommissionAudit[]
+}
+
+model Vehicle {
+  id           String          @id @default(uuid())
+  driverId     String
+  categoryId   String
+  make         String?
+  model        String?
+  color        String?
+  plateNumber  String          @unique
+  year         Int?
+  photoUrls    String[]        @default([])
+  isActive     Boolean         @default(true)
+  /// Commercial (yellow plate) permit verified by admin
+  isCommercial Boolean         @default(false)
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  driver       Driver          @relation(fields: [driverId], references: [id])
+  category     VehicleCategory @relation(fields: [categoryId], references: [id])
+  rides        Ride[]
+  routeTrips   RouteTrip[]
+  routeSchedules RouteSchedule[]
+
+  @@index([driverId, isActive])
+}
+
+model KycDocument {
+  id         String    @id @default(uuid())
+  driverId   String
+  docType    String
+  fileUrl    String
+  expiryDate DateTime?
+  status     KycStatus @default(PENDING)
+  remarks    String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  driver     Driver    @relation(fields: [driverId], references: [id])
+
+  @@index([driverId])
+}
+
+model Ride {
+  id              String     @id @default(uuid())
+  rideNumber      String     @unique
+  type            RideType
+  status          RideStatus @default(REQUESTED)
+  customerId      String
+  driverId        String?
+  vehicleId       String?
+  categoryId      String
+  pickupAddress   String
+  pickupLat       Float
+  pickupLng       Float
+  dropAddress     String
+  dropLat         Float
+  dropLng         Float
+  fromCity        String?
+  toCity          String?
+  parcelDesc      String?
+  parcelWeightKg  Float?
+  estimatedFare   Float?
+  finalFare       Float?
+  distanceKm      Float?
+  durationMin     Float?
+  /// Encoded Google Routes polyline (pickup → drop) used for map drawing; fare uses distanceKm
+  routePolyline   String?  @db.Text
+  /// Chargeable minutes the partner waited at pickup (after the free minutes) and the amount added to the fare
+  waitingMin      Float      @default(0)
+  waitingCharge   Float      @default(0)
+  /// Support refund to the passenger's wallet — at most what they paid, once per ride
+  refundAmt       Float      @default(0)
+  refundedAt      DateTime?
+  refundReason    String?
+  /// Our commission on this ride returned to the partner (once)
+  commissionWaivedAt DateTime?
+  commissionPct   Float?
+  commissionAmt   Float?
+  driverEarning   Float?
+  couponCode      String?
+  discountAmt     Float      @default(0)
+  paymentMethod   String     @default("WALLET")
+  /// PENDING until collected. Cash/UPI rides settle commission as partner dues at completion;
+  /// a UPI QR payment later credits the full fare to the partner wallet.
+  paymentStatus   String     @default("PENDING")
+  /// WALLET | CASH | UPI_QR
+  paidVia         String?
+  cancelledBy     String?
+  cancelReason    String?
+  requestedAt     DateTime   @default(now())
+  assignedAt      DateTime?
+  arrivedAt       DateTime?
+  startedAt       DateTime?
+  completedAt     DateTime?
+  cancelledAt     DateTime?
+  /// Other-city safety selfies (opaque storage refs). Required before start except Bus / city rides.
+  passengerSelfieUrl String?
+  partnerSelfieUrl   String?
+  passengerSelfieAt  DateTime?
+  partnerSelfieAt    DateTime?
+  /// Dispatch shard: H3 resolution-4 cell of the pickup (~city sized). One dispatch loop per zone at a time.
+  dispatchZone    String?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  customer        Customer         @relation("CustomerRides", fields: [customerId], references: [id])
+  driver          Driver?          @relation("DriverRides", fields: [driverId], references: [id])
+  vehicle         Vehicle?         @relation(fields: [vehicleId], references: [id])
+  category        VehicleCategory  @relation(fields: [categoryId], references: [id])
+  locations       RideLocation[]
+  rating          Rating?
+  complaints      Complaint[]
+
+  @@index([status, createdAt])
+  @@index([status, categoryId])
+  @@index([status, dispatchZone])
+  /// "My rides" history and the one-active-ride checks
+  @@index([customerId, createdAt])
+  @@index([customerId, status])
+  @@index([driverId, createdAt])
+  @@index([driverId, status])
+}
+
+/// Partitioned by month on recordedAt (raw SQL migration 20261103010000); the primary key includes it
+model RideLocation {
+  id        String   @default(uuid())
+  rideId    String
+  lat       Float
+  lng       Float
+  heading   Float?
+  speed     Float?
+  recordedAt DateTime @default(now())
+  ride      Ride     @relation(fields: [rideId], references: [id])
+
+  @@id([id, recordedAt])
+  @@index([rideId, recordedAt])
+}
+
+
+model Rating {
+  id         String   @id @default(uuid())
+  rideId     String   @unique
+  customerId String
+  score      Int
+  review     String?
+  createdAt  DateTime @default(now())
+  ride       Ride     @relation(fields: [rideId], references: [id])
+  customer   Customer @relation(fields: [customerId], references: [id])
+
+  @@index([customerId])
+}
+
+model Wallet {
+  id        String              @id @default(uuid())
+  userId    String              @unique
+  balance   Float               @default(0)
+  currency  String              @default("INR")
+  updatedAt DateTime            @updatedAt
+  createdAt DateTime            @default(now())
+  user      User                @relation(fields: [userId], references: [id])
+  txns      WalletTransaction[]
+}
+
+model WalletTransaction {
+  id          String        @id @default(uuid())
+  walletId    String
+  driverId    String?
+  type        WalletTxnType
+  amount      Float
+  balanceAfter Float
+  reference   String?
+  rideId      String?
+  notes       String?
+  createdBy   String?
+  createdAt   DateTime      @default(now())
+  wallet      Wallet        @relation(fields: [walletId], references: [id])
+  driver      Driver?       @relation(fields: [driverId], references: [id])
+
+  @@index([walletId, createdAt])
+  @@index([rideId, type])
+  @@index([reference, type])
+  @@index([driverId, createdAt])
+  @@index([walletId])
+  /// Partial unique indexes (rideId / reference not null) are created in SQL migration
+  /// wallet_money_security — defense-in-depth beyond FOR UPDATE + findDuplicate
+}
+
+/// Razorpay webhook event ids — ignore duplicates before money side effects
+model PaymentWebhookEvent {
+  id        String   @id // Razorpay event.id
+  event     String
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+/// Amount is held (WITHDRAWAL debit) at request time; refunded if rejected
+model WithdrawalRequest {
+  id              String           @id @default(uuid())
+  driverId        String
+  amount          Float
+  status          WithdrawalStatus @default(PENDING)
+  bankAccountName String?
+  bankAccountNo   String?
+  bankIfsc        String?
+  upiId           String?
+  payoutRef       String?
+  adminNotes      String?
+  processedBy     String?
+  processedAt     DateTime?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  driver          Driver           @relation(fields: [driverId], references: [id])
+
+  @@index([status, createdAt])
+  @@index([driverId, createdAt])
+}
+
+model Payment {
+  id              String        @id @default(uuid())
+  userId          String
+  amount          Float
+  status          PaymentStatus @default(PENDING)
+  gateway         String        @default("RAZORPAY")
+  razorpayOrderId String?
+  razorpayPaymentId String? @unique
+  razorpaySignature String?
+  purpose         String
+  referenceId     String?
+  /// Dynamic UPI QR (purpose RIDE_PAYMENT)
+  razorpayQrId    String?
+  qrImageUrl      String?
+  expiresAt       DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([userId, createdAt])
+  @@index([status])
+  @@index([razorpayOrderId])
+  @@index([razorpayQrId])
+  @@index([purpose, referenceId])
+}
+
+model Coupon {
+  id            String    @id @default(uuid())
+  code          String    @unique
+  description   String?
+  discountType  String
+  discountValue Float
+  maxDiscount   Float?
+  minFare       Float     @default(0)
+  usageLimit    Int?
+  usedCount     Int       @default(0)
+  validFrom     DateTime
+  validTo       DateTime
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+}
+
+model CommissionAudit {
+  id           String          @id @default(uuid())
+  categoryId   String
+  oldPct       Float
+  newPct       Float
+  changedBy    String
+  reason       String?
+  createdAt    DateTime        @default(now())
+  category     VehicleCategory @relation(fields: [categoryId], references: [id])
+}
+
+model Complaint {
+  id          String          @id @default(uuid())
+  userId      String
+  rideId      String?
+  subject     String
+  description String
+  status      ComplaintStatus @default(OPEN)
+  adminNotes  String?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  user        User            @relation("ComplaintUser", fields: [userId], references: [id])
+  ride        Ride?           @relation(fields: [rideId], references: [id])
+
+  @@index([status, createdAt])
+  @@index([userId])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  title     String
+  body      String
+  data      Json?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+}
+
+model SystemSetting {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  value     Json
+  updatedAt DateTime @updatedAt
+  updatedBy String?
+}
+
+/// Append-only. Each row stores the hash of the previous row, so edits or deletions are detectable.
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String?
+  role       String?
+  action     String
+  entity     String
+  entityId   String?
+  before     Json?
+  after      Json?
+  meta       Json?
+  reason     String?
+  ip         String?
+  userAgent  String?
+  prevHash   String?
+  hash       String?
+  createdAt  DateTime @default(now())
+  user       User?    @relation(fields: [userId], references: [id])
+
+  @@index([entity, entityId])
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
+}
+
+// ---------- Safety / SOS ----------
+
+enum IncidentStatus {
+  OPEN
+  ACKNOWLEDGED
+  RESOLVED
+  FALSE_ALARM
+}
+
+model EmergencyContact {
+  id        String   @id @default(uuid())
+  userId    String
+  name      String
+  phone     String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id])
+
+  @@unique([userId, phone])
+}
+
+/// SOS raised from an app. `snapshot` freezes who/what/where at the moment SOS was pressed.
+model Incident {
+  id             String         @id @default(uuid())
+  number         String         @unique
+  status         IncidentStatus @default(OPEN)
+  raisedById     String
+  raisedRole     String
+  rideId         String?
+  routeTripId    String?
+  routeBookingId String?
+  lat            Float?
+  lng            Float?
+  note           String?
+  snapshot       Json
+  assignedTo     String?
+  acknowledgedAt DateTime?
+  resolvedAt     DateTime?
+  resolution     String?
+  /// Keeps the incident's ride location trail out of retention cleanup
+  legalHold      Boolean        @default(true)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  raisedBy       User           @relation("IncidentRaisedBy", fields: [raisedById], references: [id])
+  events         IncidentEvent[]
+  locations      IncidentLocation[]
+
+  @@index([status, createdAt])
+  @@index([raisedById, createdAt])
+  @@index([rideId])
+}
+
+model IncidentEvent {
+  id         String   @id @default(uuid())
+  incidentId String
+  type       String
+  note       String?
+  actorId    String?
+  meta       Json?
+  createdAt  DateTime @default(now())
+  incident   Incident @relation(fields: [incidentId], references: [id])
+
+  @@index([incidentId, createdAt])
+}
+
+model IncidentLocation {
+  id         String   @id @default(uuid())
+  incidentId String
+  lat        Float
+  lng        Float
+  recordedAt DateTime @default(now())
+  incident   Incident @relation(fields: [incidentId], references: [id])
+
+  @@index([incidentId, recordedAt])
+}
+
+// ---------- Scheduled route trips (junction to junction) ----------
+
+enum RouteTripStatus {
+  SCHEDULED
+  RUNNING
+  COMPLETED
+  CANCELLED
+}
+
+enum RouteBookingStatus {
+  CONFIRMED
+  WAITLIST
+  BOARDED
+  COMPLETED
+  NO_SHOW
+  CANCELLED
+}
+
+/// Admin-approved boarding points (bus stands, highway junctions)
+model PickupPoint {
+  id        String   @id @default(uuid())
+  name      String
+  city      String
+  state     String?
+  corridor  String?
+  address   String?
+  lat       Float
+  lng       Float
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([city])
+  @@index([isActive])
+}
+
+/// Repeating trip template; trips for the coming days are created from it
+model RouteSchedule {
+  id             String    @id @default(uuid())
+  driverId       String
+  vehicleId      String
+  departTime     String
+  /// 0 = Sunday … 6 = Saturday
+  days           Int[]
+  seatsTotal     Int
+  /// [{ pointId, name, city, lat, lng, offsetMin, fareFromStart }]
+  stops          Json
+  acceptParcels  Boolean   @default(true)
+  parcelCapacityKg Float   @default(20)
+  womenOnly      Boolean   @default(false)
+  notes          String?
+  isActive       Boolean   @default(true)
+  validUntil     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  driver         Driver    @relation(fields: [driverId], references: [id])
+  vehicle        Vehicle   @relation(fields: [vehicleId], references: [id])
+  trips          RouteTrip[]
+
+  @@index([driverId, isActive])
+}
+
+model RouteTrip {
+  id               String          @id @default(uuid())
+  tripNumber       String          @unique
+  driverId         String
+  vehicleId        String
+  scheduleId       String?
+  status           RouteTripStatus @default(SCHEDULED)
+  seatsTotal       Int
+  departAt         DateTime
+  fromCity         String?
+  toCity           String?
+  acceptParcels    Boolean         @default(true)
+  parcelCapacityKg Float           @default(20)
+  womenOnly        Boolean         @default(false)
+  notes            String?
+  /// Minutes behind schedule, from the last stop the partner departed
+  delayMin         Int             @default(0)
+  delayNotifiedMin Int             @default(0)
+  currentLat       Float?
+  currentLng       Float?
+  lastLocationAt   DateTime?
+  /// Other-city (non-bus) partner safety selfie — required before Start trip
+  partnerSelfieUrl String?
+  partnerSelfieAt  DateTime?
+  startedAt        DateTime?
+  completedAt      DateTime?
+  cancelledAt      DateTime?
+  cancelledBy      String?
+  cancelReason     String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+  driver           Driver          @relation(fields: [driverId], references: [id])
+  vehicle          Vehicle         @relation(fields: [vehicleId], references: [id])
+  schedule         RouteSchedule?  @relation(fields: [scheduleId], references: [id])
+  stops            RouteTripStop[]
+  bookings         RouteBooking[]
+  corridorRequests CorridorRequest[]
+
+  @@unique([scheduleId, departAt])
+  @@index([status, departAt])
+  @@index([driverId, departAt])
+}
+
+model RouteTripStop {
+  id            String    @id @default(uuid())
+  tripId        String
+  seq           Int
+  pointId       String?
+  name          String
+  city          String?
+  lat           Float
+  lng           Float
+  offsetMin     Int
+  fareFromStart Float
+  scheduledAt   DateTime
+  arrivedAt     DateTime?
+  departedAt    DateTime?
+  trip          RouteTrip @relation(fields: [tripId], references: [id])
+
+  @@unique([tripId, seq])
+}
+
+/// A seat or parcel booking on one stretch (fromSeq → toSeq) of a trip
+model RouteBooking {
+  id             String             @id @default(uuid())
+  code           String             @unique
+  tripId         String
+  /// Null for seats the partner sold offline at the roadside
+  customerId     String?
+  kind           String             @default("SEAT")
+  source         String             @default("APP")
+  fromSeq        Int
+  toSeq          Int
+  seats          Int                @default(1)
+  fare           Float
+  commissionPct  Float              @default(0)
+  status         RouteBookingStatus @default(CONFIRMED)
+  boardingOtp    String?
+  parcelDesc     String?
+  parcelWeightKg Float?
+  receiverName   String?
+  receiverPhone  String?
+  receiverCode   String?
+  paymentMethod  String             @default("WALLET")
+  /// HELD → RELEASED (to partner) or REFUNDED
+  paymentStatus  String             @default("HELD")
+  refundAmt      Float?
+  /// Set once when the vehicle comes within approachNotifyKm of this passenger’s pickup
+  approachNotifiedAt DateTime?
+  /// Other-city (non-bus) passenger safety selfie — required before board
+  passengerSelfieUrl String?
+  passengerSelfieAt  DateTime?
+  boardedAt      DateTime?
+  completedAt    DateTime?
+  cancelledAt    DateTime?
+  cancelledBy    String?
+  cancelReason   String?
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  trip           RouteTrip          @relation(fields: [tripId], references: [id])
+  customer       Customer?          @relation(fields: [customerId], references: [id])
+
+  @@index([tripId, status])
+  @@index([customerId, createdAt])
+}
+
+// ---------- Corridor match (demand intents + request/accept on route trips) ----------
+
+enum CorridorIntentStatus {
+  OPEN
+  FULFILLED
+  EXPIRED
+  CANCELLED
+}
+
+enum CorridorRequestStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  EXPIRED
+  CANCELLED
+}
+
+/// Passenger demand on a corridor/date ("I want a seat Bilaspur→Raipur tomorrow")
+model CorridorIntent {
+  id           String               @id @default(uuid())
+  customerId   String
+  dateYmd      String
+  seats        Int                  @default(1)
+  fromCity     String?
+  toCity       String?
+  fromLat      Float
+  fromLng      Float
+  fromLabel    String?
+  toLat        Float
+  toLng        Float
+  toLabel      String?
+  fromPointId  String?
+  toPointId    String?
+  /// Preferred category slug: bike | auto | car | bus (optional)
+  categorySlug String?
+  corridor     String?
+  note         String?
+  status       CorridorIntentStatus @default(OPEN)
+  expiresAt    DateTime
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+  customer     Customer             @relation(fields: [customerId], references: [id])
+  requests     CorridorRequest[]
+
+  @@index([customerId, status])
+  @@index([dateYmd, status])
+  @@index([status, expiresAt])
+}
+
+/// Passenger request to board a stretch of a published route trip (privacy unlock after accept)
+model CorridorRequest {
+  id            String                @id @default(uuid())
+  intentId      String?
+  tripId        String
+  customerId    String
+  driverId      String
+  fromSeq       Int
+  toSeq         Int
+  seats         Int                   @default(1)
+  /// System stretch fare × seats (before markup)
+  systemFare    Float
+  /// Agreed fare (≤ system × (1 + maxAskMarkupPct))
+  askFare       Float
+  paymentMethod String                @default("WALLET")
+  pickupLat     Float?
+  pickupLng     Float?
+  pickupLabel   String?
+  dropLat       Float?
+  dropLng       Float?
+  dropLabel     String?
+  message       String?
+  /// Who started the ask: PASSENGER (default) or PARTNER (invite from demand)
+  initiatedBy   String                @default("PASSENGER")
+  status        CorridorRequestStatus @default(PENDING)
+  bookingId     String?               @unique
+  expiresAt     DateTime
+  respondedAt   DateTime?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+  intent        CorridorIntent?       @relation(fields: [intentId], references: [id])
+  trip          RouteTrip             @relation(fields: [tripId], references: [id])
+  customer      Customer              @relation(fields: [customerId], references: [id])
+  driver        Driver                @relation(fields: [driverId], references: [id])
+
+  @@index([tripId, status])
+  @@index([customerId, status])
+  @@index([driverId, status])
+  @@index([status, expiresAt])
+}

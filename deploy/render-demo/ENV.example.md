@@ -1,0 +1,35 @@
+# Render free web service — demo env (NODE_ENV=development)
+
+Do not set NODE_ENV=production on this demo: validateEnv blocks OTP_DEV_MODE, SMS console, CORS *, and missing S3.
+
+## Build / start (Native Node, not Docker)
+
+- Runtime: Node 22
+- Build: `npm ci && npx prisma generate`
+- Start: `npx prisma migrate deploy && node src/server.js`
+- Health: `/health`
+
+## Required env
+
+```
+NODE_ENV=development
+PORT=4000
+APP_ROLE=all
+TRUST_PROXY=1
+PUBLIC_API_URL=https://YOUR-SERVICE.onrender.com
+DATABASE_URL=<Neon pooled URL>
+REDIS_URL=<Upstash rediss:// URL>
+JWT_SECRET=<32+ random chars>
+JWT_EXPIRES_IN=7d
+CORS_ORIGINS=*
+OTP_EXPIRY_MINUTES=10
+OTP_DEV_MODE=true
+SMS_PROVIDER=console
+ADMIN_BOOTSTRAP_PHONES=9999999999
+PUSH_ENABLED=false
+DISPATCH_INTERVAL_MS=2500
+DRIVER_PRESENCE_MS=30000
+DISPATCH_USE_GOOGLE_ROUTES=false
+```
+
+After first deploy: `npm run db:seed` via Render shell, or one-off job.

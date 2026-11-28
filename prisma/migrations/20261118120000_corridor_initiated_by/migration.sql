@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE "CorridorRequest" ADD COLUMN IF NOT EXISTS "initiatedBy" TEXT NOT NULL DEFAULT 'PASSENGER';

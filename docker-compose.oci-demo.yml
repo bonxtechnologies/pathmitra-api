@@ -1,0 +1,58 @@
+# Oracle Cloud Always Free demo stack (single VM).
+# Usage on the VM:
+#   docker compose -f docker-compose.oci-demo.yml --env-file .env.oci-demo up -d --build
+#   docker compose -f docker-compose.oci-demo.yml exec api npx prisma migrate deploy
+#   docker compose -f docker-compose.oci-demo.yml exec -e NODE_ENV=development api node prisma/seed.js
+#
+# Open OCI Security List / NSG for TCP 22 and 4000 (and 80/443 if you add nginx later).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pathmitra_demo}
+      POSTGRES_DB: pathmitra
+    volumes:
+      - oci_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    volumes:
+      - oci_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "4000:4000"
+    env_file:
+      - .env.oci-demo
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-pathmitra_demo}@postgres:5432/pathmitra?schema=public&connection_limit=20
+      REDIS_URL: redis://redis:6379
+      APP_ROLE: all
+      PORT: "4000"
+      TRUST_PROXY: "1"
+
+volumes:
+  oci_pg:
+  oci_redis:

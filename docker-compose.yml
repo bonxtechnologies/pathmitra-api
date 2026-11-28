@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pathmitra-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: pathmitra
+    # Room for many API processes when testing scale locally
+    command: postgres -c max_connections=300 -c shared_buffers=256MB
+    ports:
+      - "5433:5432"
+    volumes:
+      - pathmitra_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: pathmitra-redis
+    # One local Redis holds locks, queues and cache together, so never evict silently
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    ports:
+      - "6379:6379"
+    volumes:
+      - pathmitra_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Optional connection pooler, same role as PgBouncer / RDS Proxy in production:
+  #   docker compose --profile scale up -d
+  #   DATABASE_URL=postgresql://postgres:postgres@localhost:6432/pathmitra?schema=public&pgbouncer=true
+  # Run migrations against the direct port (5433), not through the pooler.
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: pathmitra-pgbouncer
+    profiles: ["scale"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/pathmitra
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "5000"
+      DEFAULT_POOL_SIZE: "50"
+      AUTH_TYPE: scram-sha-256
+    ports:
+      - "6432:5432"
+
+volumes:
+  pathmitra_pg:
+  pathmitra_redis:

@@ -1,0 +1,233 @@
+// Must load first so HTTP, Express, Redis and Postgres get instrumented
+const tracing = require('./tracing');
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const http = require('http');
+const crypto = require('crypto');
+const config = require('./config');
+const { validateEnv } = require('./config/validateEnv');
+const { errorHandler } = require('./middleware/errorHandler');
+const { setupWebsocket } = require('./websocket');
+const { connectRedis } = require('./config/redis');
+const { initLocationStore } = require('./services/locationStore');
+const { startDispatchWorker, stopDispatchWorker } = require('./jobs/dispatchWorker');
+const { startMaintenance, stopMaintenance } = require('./jobs/maintenance');
+const { apiLimiter } = require('./middleware/rateLimitRedis');
+const queue = require('./lib/queue');
+const metrics = require('./lib/metrics');
+const redisCache = require('./config/redisCache');
+
+const authRoutes = require('./routes/auth');
+const rideRoutes = require('./routes/rides');
+const walletRoutes = require('./routes/wallet');
+const driverRoutes = require('./routes/drivers');
+const adminRoutes = require('./routes/admin');
+const placesRoutes = require('./routes/places');
+const uploadRoutes = require('./routes/uploads');
+const routeTripRoutes = require('./routes/routeTrips');
+const corridorRoutes = require('./routes/corridor');
+const safetyRoutes = require('./routes/safety');
+const { router: paymentRoutes, razorpayWebhook } = require('./routes/payments');
+const miscRoutes = require('./routes/index');
+
+const app = express();
+const server = http.createServer(app);
+
+// Behind ALB (and optional nginx) — needed for real client IPs in rate limits
+app.set('trust proxy', config.trustProxy);
+app.disable('x-powered-by');
+
+app.use((req, res, next) => {
+  req.id = req.headers['x-request-id'] || crypto.randomUUID();
+  res.setHeader('X-Request-Id', req.id);
+  next();
+});
+app.use(metrics.middleware);
+app.use(tracing.tagRequest);
+
+const PRIVATE_IP = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|::ffff:(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\.)/;
+
+/** Prometheus scrape: METRICS_TOKEN bearer, or (without a token) only from inside the private network */
+app.get('/metrics', async (req, res) => {
+  const header = req.headers.authorization || '';
+  const allowed = config.metricsToken
+    ? header === `Bearer ${config.metricsToken}`
+    : PRIVATE_IP.test(req.ip || '');
+  if (!allowed) return res.status(404).end();
+  const io = app.get('io');
+  const background = runsBackground();
+  const [queues, outbox, recon] = await Promise.all([
+    queue.depth().catch(() => ({})),
+    background ? require('./services/outboxService').pending().catch(() => null) : null,
+    background ? require('./services/reconciliationService').latest().catch(() => null) : null,
+  ]);
+  res.type('text/plain; version=0.0.4').send(
+    metrics.render({
+      sockets: io?.engine?.clientsCount ?? 0,
+      queues,
+      cache: require('./config/redisCache').stats(),
+      breakers: require('./lib/breaker').stats(),
+      dispatch: background ? require('./jobs/dispatchWorker').stats() : null,
+      outbox,
+      reconciliation: recon,
+    })
+  );
+});
+app.use(helmet());
+app.use(cors({ origin: config.corsOrigins.includes('*') ? true : config.corsOrigins, credentials: false }));
+
+/** HTTP /api is only for api|all. Realtime and worker keep health/metrics + sockets/jobs. */
+const servesHttpApi = () => config.role === 'all' || config.role === 'api';
+const runsBackground = () => config.role === 'all' || config.role === 'worker';
+
+// Raw body for HMAC — must be before express.json(); only on API roles
+if (servesHttpApi()) {
+  app.post('/api/payments/razorpay/webhook', express.raw({ type: 'application/json', limit: '1mb' }), razorpayWebhook);
+}
+
+app.use(express.json({ limit: '2mb' }));
+morgan.token('rid', (req) => req.id);
+app.use(
+  morgan(config.isProd ? ':remote-addr :method :url :status :res[content-length] - :response-time ms rid=:rid' : 'dev', {
+    skip: (req) => req.path === '/health',
+  })
+);
+
+/** Liveness — cheap, used by ALB target group */
+app.get('/health', (req, res) => {
+  const redis = require('./config/redis');
+  const locationStore = require('./services/locationStore');
+  res.json({
+    success: true,
+    service: 'pathmitra-api',
+    brand: 'Path Mitra India',
+    env: config.env,
+    role: config.role,
+    version: process.env.APP_VERSION || null,
+    time: new Date().toISOString(),
+    pid: process.pid,
+    uptimeSec: Math.round(process.uptime()),
+    redis: redis.stats(),
+    cache: redisCache.stats(),
+    breakers: require('./lib/breaker').stats(),
+    locationStore: locationStore.stats(),
+    dispatchIntervalMs: config.dispatchIntervalMs,
+    driverPresenceMs: config.driverPresenceMs,
+    scale: {
+      redisRequiredForMultiInstance: true,
+      dispatchLocks: 'pm:lock:dispatch:<zone> (one loop per city-sized zone)',
+      atomicRideAssign: true,
+      idempotentWalletSettle: true,
+    },
+  });
+});
+
+/** Readiness — verifies DB + Redis; use for deploy smoke checks */
+app.get('/health/ready', async (req, res) => {
+  const prisma = require('./config/db');
+  const redis = require('./config/redis');
+  const checks = { db: false, redis: redis.isReady() || !config.redisUrl };
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    checks.db = true;
+  } catch {
+    /* reported below */
+  }
+  const ok = checks.db && checks.redis && !shuttingDown;
+  const queues = await queue.depth().catch(() => ({}));
+  res.status(ok ? 200 : 503).json({ success: ok, role: config.role, checks, queues, shuttingDown });
+});
+
+if (servesHttpApi()) {
+  app.use('/api', apiLimiter);
+  app.use('/api/auth', authRoutes);
+  app.use('/api/rides', rideRoutes);
+  app.use('/api/wallet', walletRoutes);
+  app.use('/api/drivers', driverRoutes);
+  app.use('/api/admin', adminRoutes);
+  app.use('/api/places', placesRoutes);
+  app.use('/api/routes', require('./routes/routes'));
+  app.use('/api/uploads', uploadRoutes);
+  app.use('/api/payments', paymentRoutes);
+  app.use('/api/route-trips', routeTripRoutes);
+  app.use('/api/corridor', corridorRoutes);
+  app.use('/api/safety', safetyRoutes);
+  app.use('/api', miscRoutes);
+  app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'Not found' }));
+} else {
+  app.use('/api', (req, res) =>
+    res.status(404).json({
+      success: false,
+      message: `This process (APP_ROLE=${config.role}) does not serve the HTTP API`,
+    })
+  );
+}
+app.use(errorHandler);
+
+let shuttingDown = false;
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[server] ${signal} received — draining`);
+  stopDispatchWorker();
+  stopMaintenance();
+  require('./services/outboxService').stopRelay();
+  await queue.stopConsumers().catch(() => {});
+  await tracing.shutdownTracing();
+  const force = setTimeout(() => process.exit(1), 15000);
+  force.unref();
+  try {
+    const io = app.get('io');
+    if (io) await new Promise((r) => io.close(() => r()));
+    await new Promise((r) => server.close(() => r()));
+    await require('./config/db').$disconnect();
+    const redis = require('./config/redis');
+    await Promise.allSettled([redis.getClient()?.quit(), redis.getSubClient()?.quit(), redisCache.close()]);
+  } catch (e) {
+    console.error('[server] shutdown error', e.message);
+  }
+  process.exit(0);
+}
+
+async function start() {
+  validateEnv();
+  await connectRedis();
+  await redisCache.connectCacheRedis();
+  await initLocationStore();
+  await require('./services/restoreOnlinePartners')
+    .restoreOnlinePartners()
+    .catch((e) => console.warn('[locationStore] restore skipped:', e.message));
+  // Every role keeps Socket.IO: api/worker processes emit through the Redis adapter,
+  // the load balancer sends /socket.io traffic to the realtime group
+  await setupWebsocket(server, app);
+  if (runsBackground()) {
+    startDispatchWorker(app);
+    startMaintenance(app);
+    require('./services/notificationService');
+    await queue.startConsumers();
+    require('./services/outboxService').startRelay(app);
+    await require('./jobs/partitions').ensurePartitions().catch((e) => console.warn('[partitions]', e.message));
+  }
+  console.log(`[server] role=${config.role}`);
+  // ALB idle timeout is 60s by default; keep Node's keep-alive above it
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.listen(config.port, () => {
+    console.log(`Path Mitra API listening on :${config.port} (${config.env})`);
+  });
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
+}
+
+if (require.main === module) {
+  start().catch((e) => {
+    console.error('[server] failed to start:', e.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { app, server, start };

@@ -1,0 +1,147 @@
+# Production-shaped stack on one machine: load balancer, scaled API, realtime, worker, pooled DB, two Redis.
+#
+#   docker compose -f docker-compose.scale.yml up -d --build
+#   docker compose -f docker-compose.scale.yml run --rm migrate npm run db:seed     # demo data, first time only
+#   docker compose -f docker-compose.scale.yml up -d --scale api=6 --scale realtime=3
+#   curl http://localhost:8080/api/app-config -i     # X-Cache: MISS, then HIT
+#   k6 run -e BASE=http://localhost:8080 -e VUS=1000 scripts/load/k6-hot-paths.js
+#
+# Apps on a phone: EXPO_PUBLIC_API_URL=http://<mac-lan-ip>:8080
+# Runs with NODE_ENV=development (OTP code 123456, console SMS); nothing here is meant for a server.
+name: pathmitra-scale
+
+x-app-env: &app-env
+  NODE_ENV: development
+  PORT: "4000"
+  TRUST_PROXY: "1"
+  PUBLIC_API_URL: http://localhost:8080
+  # Through PgBouncer (transaction pooling): small per-process pools, many processes
+  DATABASE_URL: postgresql://postgres:postgres@pgbouncer:5432/pathmitra?schema=public&pgbouncer=true&connection_limit=10&pool_timeout=10
+  REDIS_URL: redis://redis-core:6379
+  REDIS_CACHE_URL: redis://redis-cache:6379
+  JWT_SECRET: ${JWT_SECRET:-local-scale-stack-only-0b6f1c7e9a2d4f8b}
+  CORS_ORIGINS: "*"
+  OTP_DEV_MODE: "true"
+  SMS_PROVIDER: console
+  PUSH_ENABLED: "false"
+  RATE_LIMIT_DISABLED: ${RATE_LIMIT_DISABLED:-false}
+  QUEUE_CONCURRENCY: "16"
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+
+x-app: &app
+  build: .
+  image: pathmitra-api:local
+  restart: unless-stopped
+  depends_on: &app-deps
+    migrate:
+      condition: service_completed_successfully
+    pgbouncer:
+      condition: service_started
+    redis-core:
+      condition: service_healthy
+    redis-cache:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: pathmitra
+    command: postgres -c max_connections=400 -c shared_buffers=512MB -c effective_cache_size=1536MB -c work_mem=8MB
+    ports:
+      - "5434:5432"
+    volumes:
+      - pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/pathmitra
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "10000"
+      DEFAULT_POOL_SIZE: "80"
+      AUTH_TYPE: scram-sha-256
+
+  # Locks, OTP, sessions, queues, GPS, socket pub/sub — must never evict
+  redis-core:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    volumes:
+      - redis_core:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Pure cache — safe to lose, evicts least-recently-used keys when full
+  redis-cache:
+    image: redis:7-alpine
+    command: redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # One-off schema migration per release; app containers wait for it to finish
+  migrate:
+    build: .
+    image: pathmitra-api:local
+    command: npx prisma migrate deploy
+    environment:
+      <<: *app-env
+      # Migrations need a direct session, not a transaction-pooled one
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/pathmitra?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app
+    environment:
+      <<: *app-env
+      APP_ROLE: api
+    deploy:
+      replicas: 3
+
+  realtime:
+    <<: *app
+    environment:
+      <<: *app-env
+      APP_ROLE: realtime
+    deploy:
+      replicas: 2
+
+  # Exactly one: dispatch leadership is also locked in Redis, but queues and timers belong here
+  worker:
+    <<: *app
+    environment:
+      <<: *app-env
+      APP_ROLE: worker
+
+  nginx:
+    image: nginx:1.28-alpine
+    depends_on:
+      - api
+      - realtime
+    ports:
+      - "8080:80"
+    volumes:
+      - ./deploy/scale/nginx.conf:/etc/nginx/nginx.conf:ro
+    restart: unless-stopped
+
+volumes:
+  pg:
+  redis_core:

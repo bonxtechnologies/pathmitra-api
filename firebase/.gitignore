@@ -1,0 +1,4 @@
+# Real credentials — never commit
+service-account.json
+*.pem
+*-firebase-adminsdk-*.json
