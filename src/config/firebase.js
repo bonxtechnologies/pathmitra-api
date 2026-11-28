@@ -2,6 +2,8 @@
  * Firebase Admin (FCM) for Android / iOS / web device tokens.
  * Set either FIREBASE_SERVICE_ACCOUNT_JSON (full JSON string) or
  * FIREBASE_SERVICE_ACCOUNT_PATH (path to the service-account .json file).
+ *
+ * Uses the modular firebase-admin v14 API (getApps / cert / getMessaging).
  */
 const fs = require('fs');
 const path = require('path');
@@ -26,20 +28,22 @@ function loadServiceAccount() {
 }
 
 function init() {
-  if (app || initError) return messaging;
+  if (messaging) return messaging;
+  if (initError) return null;
   try {
     const sa = loadServiceAccount();
     if (!sa) {
       initError = new Error('Firebase service account not configured');
+      console.warn('[firebase] init skipped: service account not configured');
       return null;
     }
-    // Lazy require so local dev without firebase-admin still boots if unused
-    const admin = require('firebase-admin');
-    app = admin.apps.length
-      ? admin.app()
-      : admin.initializeApp({ credential: admin.credential.cert(sa) });
-    messaging = admin.messaging(app);
-    if (!config.isProd) console.log('[firebase] Admin SDK ready');
+    // Lazy require so local boot without the package still works when unused
+    const { initializeApp, getApps, cert } = require('firebase-admin/app');
+    const { getMessaging } = require('firebase-admin/messaging');
+    const existing = getApps();
+    app = existing.length ? existing[0] : initializeApp({ credential: cert(sa) });
+    messaging = getMessaging(app);
+    console.log('[firebase] Admin SDK ready', { projectId: sa.project_id || null });
     return messaging;
   } catch (e) {
     initError = e;
@@ -52,8 +56,8 @@ function isReady() {
   return Boolean(init() || messaging);
 }
 
-function getMessaging() {
+function getMessagingInstance() {
   return init();
 }
 
-module.exports = { init, isReady, getMessaging };
+module.exports = { init, isReady, getMessaging: getMessagingInstance };

@@ -26,10 +26,17 @@ OTP_EXPIRY_MINUTES=10
 OTP_DEV_MODE=true
 SMS_PROVIDER=console
 ADMIN_BOOTSTRAP_PHONES=9999999999
-PUSH_ENABLED=false
+PUSH_ENABLED=true
+FIREBASE_SERVICE_ACCOUNT_JSON=<paste pathmitra-firebase service-account JSON as one line>
 DISPATCH_INTERVAL_MS=2500
 DRIVER_PRESENCE_MS=30000
 DISPATCH_USE_GOOGLE_ROUTES=false
 ```
 
 After first deploy: `npm run db:seed` via Render shell, or one-off job.
+
+## Firebase
+
+- Local: `firebase/service-account.json` (from Desktop `pathmitra-firebase-*-adminsdk-*.json`)
+- Apps: passenger/partner `firebase/google-services.json`; admin `VITE_FIREBASE_*` + VAPID
+- `/health` reports `{ push: { enabled, firebase } }` once Admin SDK inits

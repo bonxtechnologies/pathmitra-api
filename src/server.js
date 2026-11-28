@@ -99,6 +99,7 @@ app.use(
 app.get('/health', (req, res) => {
   const redis = require('./config/redis');
   const locationStore = require('./services/locationStore');
+  const firebase = require('./config/firebase');
   res.json({
     success: true,
     service: 'pathmitra-api',
@@ -113,6 +114,10 @@ app.get('/health', (req, res) => {
     cache: redisCache.stats(),
     breakers: require('./lib/breaker').stats(),
     locationStore: locationStore.stats(),
+    push: {
+      enabled: config.push.enabled,
+      firebase: firebase.isReady(),
+    },
     dispatchIntervalMs: config.dispatchIntervalMs,
     driverPresenceMs: config.driverPresenceMs,
     scale: {
@@ -194,6 +199,8 @@ async function shutdown(signal) {
 
 async function start() {
   validateEnv();
+  // Eager FCM init so /health and first push jobs see ready/fail immediately
+  require('./config/firebase').init();
   await connectRedis();
   await redisCache.connectCacheRedis();
   await initLocationStore();
