@@ -23,7 +23,18 @@ const IST_MIN = 330;
 const SEAT_USING = ['CONFIRMED', 'BOARDED'];
 const OPEN_BOOKING = ['CONFIRMED', 'WAITLIST', 'BOARDED'];
 const MIN_LEAD_MIN = 30;
-const SEAT_CAP_BY_CATEGORY = { bike: 1, auto: 3, car: 6, bus: 50 };
+/** Shared-seat capacity by vehicle — all categories can publish shared seats (bike = 1 pillion). */
+const SEAT_CAP_BY_CATEGORY = {
+  bike: 1,
+  auto: 3,
+  'e-rick': 3,
+  erick: 3,
+  erickshaw: 3,
+  car: 6,
+  taxi: 6,
+  cab: 6,
+  bus: 50,
+};
 const MAX_SEATS_PER_BOOKING = 6;
 const LOCATION_MIN_MS = 4000;
 const AVG_HIGHWAY_KMH = 45;
@@ -991,6 +1002,16 @@ async function book(user, tripId, body = {}) {
   if (!user.customer) throw bad('Customer profile required', 403);
   const s = await settingsService.get('routeTrips');
   const kind = body.kind === 'PARCEL' ? 'PARCEL' : 'SEAT';
+  /**
+   * SHARED — pay per seat for `seats` (party size).
+   * WHOLE_VEHICLE — pay for all seats on the stretch (private charter fare) but only
+   * occupy `seats` (party size). Empty seats stay free for the partner to fill
+   * (app / offline) so multi-city trips keep filling empty seats.
+   */
+  const bookingMode =
+    kind === 'SEAT' && String(body.bookingMode || body.mode || '').toUpperCase() === 'WHOLE_VEHICLE'
+      ? 'WHOLE_VEHICLE'
+      : 'SHARED';
   const fromSeq = Math.round(Number(body.fromSeq));
   const toSeq = Math.round(Number(body.toSeq));
   const seats = kind === 'PARCEL' ? 0 : Math.round(Number(body.seats) || 1);
@@ -1030,9 +1051,17 @@ async function book(user, tripId, body = {}) {
       throw bad(`Only ${avail.parcelKgLeft} kg parcel space left on this stretch`, 409);
     }
 
-    const fare = kind === 'PARCEL'
-      ? parcelFare(roadKm(A, B, s), parcel.weightKg, s)
-      : (B.fareFromStart - A.fareFromStart) * seats;
+    const seatFare = B.fareFromStart - A.fareFromStart;
+    let fare;
+    if (kind === 'PARCEL') {
+      fare = parcelFare(roadKm(A, B, s), parcel.weightKg, s);
+    } else if (bookingMode === 'WHOLE_VEHICLE') {
+      // Pay for the full vehicle on this stretch; inventory only holds the party size
+      const billableSeats = Math.max(seats, avail.seatsLeft, trip.seatsTotal || seats);
+      fare = seatFare * billableSeats;
+    } else {
+      fare = seatFare * seats;
+    }
     let code = randomCode(6);
     while (await tx.routeBooking.findUnique({ where: { code } })) code = randomCode(6);
 
@@ -1048,6 +1077,7 @@ async function book(user, tripId, body = {}) {
         customerId: user.customer.id,
         kind,
         source: 'APP',
+        bookingMode,
         fromSeq,
         toSeq,
         seats,
@@ -1070,18 +1100,25 @@ async function book(user, tripId, body = {}) {
       await walletTx(tx, user.id, -fare, {
         type: 'RIDE_DEBIT',
         reference: `RB:${booking.id}`,
-        notes: `Route trip ${trip.tripNumber} · ${A.name} → ${B.name}`,
+        notes:
+          bookingMode === 'WHOLE_VEHICLE'
+            ? `Route trip ${trip.tripNumber} · whole vehicle · ${A.name} → ${B.name}`
+            : `Route trip ${trip.tripNumber} · ${A.name} → ${B.name}`,
       });
     }
-    return { booking, trip, A, B };
+    return { booking, trip, A, B, bookingMode, seats };
   });
 
-  const { booking, trip, A, B } = result;
+  const { booking, trip, A, B, bookingMode: mode, seats: partySeats } = result;
   if (booking.status === 'CONFIRMED') {
     notifyPartner(
       trip,
-      kind === 'PARCEL' ? 'New parcel booking' : 'New seat booking',
-      kind === 'PARCEL' ? `${booking.parcelWeightKg} kg parcel ${A.name} → ${B.name}` : `${seats} seat(s) ${A.name} → ${B.name}`,
+      kind === 'PARCEL' ? 'New parcel booking' : mode === 'WHOLE_VEHICLE' ? 'Whole-vehicle booking' : 'New seat booking',
+      kind === 'PARCEL'
+        ? `${booking.parcelWeightKg} kg parcel ${A.name} → ${B.name}`
+        : mode === 'WHOLE_VEHICLE'
+          ? `Whole vehicle (${partySeats} travelling) ${A.name} → ${B.name} · empty seats still fillable`
+          : `${partySeats} seat(s) ${A.name} → ${B.name}`,
       { bookingId: booking.id }
     );
   }

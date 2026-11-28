@@ -10,6 +10,7 @@ const notificationService = require('../services/notificationService');
 const ridePaymentService = require('../services/ridePaymentService');
 const duesService = require('../services/duesService');
 const rideSelfieService = require('../services/rideSelfieService');
+const rideVoiceService = require('../services/rideVoiceService');
 const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
 
 const router = express.Router();
@@ -262,7 +263,35 @@ router.post('/:id/accept', authenticate, requireRoles('DRIVER'), async (req, res
   }
 });
 
-/** Other-city (MULTI_CITY) safety selfie — city rides and bus excluded */
+/** Car/auto in-trip voice clip gate */
+router.get('/:id/voice', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
+  try {
+    const data = await rideVoiceService.getGate(req.user, req.params.id);
+    return success(res, data);
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.get('/:id/voice/clips', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
+  try {
+    const clips = await rideVoiceService.listMine(req.user, req.params.id);
+    return success(res, clips);
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.post('/:id/voice', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
+  try {
+    const clip = await rideVoiceService.addClip(req.user, req.params.id, req.body || {});
+    return success(res, clip, 'Voice clip saved');
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Other-city (MULTI_CITY) safety selfie — car/auto only */
 router.post('/:id/selfie', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
   try {
     const updated = await rideSelfieService.submit(req.user, req.params.id, req.body || {});
@@ -327,8 +356,9 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
     if (status === 'COMPLETED') {
       updated = await rideService.completeRide(req.params.id);
       await locationStore.clearRideLocation(req.params.id);
-      // Trip-scoped only — delete selfie files as soon as the ride ends
+      // Trip-scoped only — delete selfie / voice files as soon as the ride ends
       await rideSelfieService.purgeForRide(req.params.id).catch((e) => console.warn('[selfie] purge', e.message));
+      await rideVoiceService.purgeForRide(req.params.id).catch((e) => console.warn('[voice] purge', e.message));
       updated = await prisma.ride.findUnique({ where: { id: req.params.id }, include: { ...RIDE_PUBLIC_INCLUDE, rating: true } }) || updated;
     } else if (status === 'CANCELLED') {
       updated = await rideService.updateRideStatus(req.params.id, 'CANCELLED', {
@@ -337,6 +367,7 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
       }, { fromStatuses: CANCELLABLE });
       await locationStore.clearRideLocation(req.params.id);
       await rideSelfieService.purgeForRide(req.params.id).catch((e) => console.warn('[selfie] purge', e.message));
+      await rideVoiceService.purgeForRide(req.params.id).catch((e) => console.warn('[voice] purge', e.message));
       updated = await prisma.ride.findUnique({ where: { id: req.params.id }, include: { ...RIDE_PUBLIC_INCLUDE, rating: true } }) || updated;
     } else {
       updated = await rideService.updateRideStatus(req.params.id, status, arrivedExtra, { fromStatuses: TRANSITIONS[status] });

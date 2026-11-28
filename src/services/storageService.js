@@ -21,9 +21,17 @@ const ALLOWED_TYPES = {
   'image/webp': 'webp',
   'image/heic': 'heic',
   'application/pdf': 'pdf',
+  'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/webm': 'webm',
+  'audio/3gpp': '3gp',
 };
 
-const PURPOSES = new Set(['KYC', 'AVATAR', 'VEHICLE', 'RIDE_SELFIE']);
+const PURPOSES = new Set(['KYC', 'AVATAR', 'VEHICLE', 'RIDE_SELFIE', 'RIDE_VOICE']);
 
 let s3Client = null;
 function s3() {
@@ -59,7 +67,7 @@ function buildKey({ purpose, ownerId, docType, ext }) {
 async function createUpload({ purpose, ownerId, docType, contentType, size }) {
   if (!PURPOSES.has(purpose)) throw badRequest('Invalid upload purpose');
   const ext = ALLOWED_TYPES[contentType];
-  if (!ext) throw badRequest('Only JPG, PNG, WEBP, HEIC or PDF files are allowed');
+  if (!ext) throw badRequest('Unsupported file type for this upload');
   if (size != null && Number(size) > config.aws.maxUploadBytes) {
     throw badRequest(`File too large (max ${Math.round(config.aws.maxUploadBytes / 1024 / 1024)} MB)`);
   }
@@ -114,9 +122,14 @@ function isOwnedReference(fileUrl, { purpose, ownerId }) {
 
 async function signViewUrl(fileUrl) {
   const s = String(fileUrl || '');
-  // Ride selfies must never get a shareable/downloadable signed URL — use authenticated stream only
-  if (s.includes('/ride_selfie/') || s.includes('ride_selfie/')) {
-    throw Object.assign(new Error('Safety selfies can only be viewed through the secure viewer — not downloaded'), { status: 403 });
+  // Ride selfies / voice clips must never get a shareable signed URL — use authenticated stream only
+  if (
+    s.includes('/ride_selfie/')
+    || s.includes('ride_selfie/')
+    || s.includes('/ride_voice/')
+    || s.includes('ride_voice/')
+  ) {
+    throw Object.assign(new Error('Safety media can only be viewed through the secure viewer — not downloaded'), { status: 403 });
   }
   if (s.startsWith('s3://')) {
     const [, rest] = s.split('s3://');

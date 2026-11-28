@@ -31,7 +31,7 @@ const DEFAULTS = {
      * passenger’s pickup (bus stop, or flexible pin for bike/auto/e-rick),
      * push-notify that passenger once on their phone.
      */
-    approachNotifyKm: 1,
+    approachNotifyKm: 3,
     allowPrivateVehicles: true,
     /** Corridor match: partner ask fare ≤ system stretch × (1 + this) */
     maxAskMarkupPct: 0.1,
@@ -59,11 +59,18 @@ const DEFAULTS = {
     sosPingSeconds: 5,
     /**
      * Other-city safety selfies (instant MULTI_CITY + scheduled corridor / route trips).
-     * City rides never require selfies. Bus (public transport) is excluded via slugs below.
+     * City rides never. Only car / auto (allow-list). Bike, e-rick, bus never.
      */
     multiCitySelfieRequired: true,
-    /** Category slugs that skip the other-city selfie gate (bus = public transport) */
-    multiCitySelfieExcludeSlugs: ['bus'],
+    /** Preferred: only these slugs require selfies */
+    multiCitySelfieAllowSlugs: ['car', 'auto', 'taxi', 'cab'],
+    /** Legacy exclude list — still applied after allow-list when present */
+    multiCitySelfieExcludeSlugs: ['bus', 'bike', 'e-rick', 'erick', 'erickshaw'],
+    /**
+     * In-trip voice recording (passenger + partner), car / auto only while IN_PROGRESS.
+     */
+    voiceRecordingEnabled: true,
+    voiceRecordingAllowSlugs: ['car', 'auto', 'taxi', 'cab'],
   },
   /**
    * Partner KYC identity path (Aadhaar / DL).
@@ -78,6 +85,11 @@ const DEFAULTS = {
   rides: {
     /** Auto-cancel SEARCHING with no partner after this many minutes; passenger is notified */
     searchTimeoutMin: 15,
+    /**
+     * Once per ride: push passenger when assigned partner is within this km of pickup
+     * (ASSIGNED / DRIVER_ARRIVING). Default 3 km per client safety requirement.
+     */
+    approachNotifyKm: 3,
   },
   retention: {
     rideLocationDays: 180,

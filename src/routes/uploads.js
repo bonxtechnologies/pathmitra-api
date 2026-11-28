@@ -9,7 +9,7 @@ const router = express.Router();
 
 function ownerFor(user, purpose) {
   if (purpose === 'KYC' || purpose === 'VEHICLE') return user.driver?.id || null;
-  // AVATAR + RIDE_SELFIE: any signed-in user (passenger or partner)
+  // AVATAR + RIDE_SELFIE + RIDE_VOICE: any signed-in user (passenger or partner)
   return user.id;
 }
 

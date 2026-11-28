@@ -456,11 +456,13 @@ model Ride {
   startedAt       DateTime?
   completedAt     DateTime?
   cancelledAt     DateTime?
-  /// Other-city safety selfies (opaque storage refs). Required before start except Bus / city rides.
+  /// Other-city safety selfies (opaque storage refs). Required for car/auto before start (not bike / e-rick / bus / city).
   passengerSelfieUrl String?
   partnerSelfieUrl   String?
   passengerSelfieAt  DateTime?
   partnerSelfieAt    DateTime?
+  /// Set once when the assigned partner comes within rides.approachNotifyKm of pickup (passenger push).
+  partnerNearNotifiedAt DateTime?
   /// Dispatch shard: H3 resolution-4 cell of the pickup (~city sized). One dispatch loop per zone at a time.
   dispatchZone    String?
   createdAt       DateTime   @default(now())
@@ -471,6 +473,7 @@ model Ride {
   vehicle         Vehicle?         @relation(fields: [vehicleId], references: [id])
   category        VehicleCategory  @relation(fields: [categoryId], references: [id])
   locations       RideLocation[]
+  voiceClips      RideVoiceClip[]
   rating          Rating?
   complaints      Complaint[]
 
@@ -894,6 +897,24 @@ model RouteTripStop {
   @@unique([tripId, seq])
 }
 
+/// In-trip voice clip (car / auto). Opaque storage; purged when the ride ends.
+model RideVoiceClip {
+  id          String   @id @default(uuid())
+  rideId      String
+  userId      String
+  /// CUSTOMER | DRIVER
+  role        String
+  fileUrl     String
+  durationSec Float?
+  startedAt   DateTime @default(now())
+  endedAt     DateTime?
+  createdAt   DateTime @default(now())
+  ride        Ride     @relation(fields: [rideId], references: [id], onDelete: Cascade)
+
+  @@index([rideId, createdAt])
+  @@index([userId, createdAt])
+}
+
 /// A seat or parcel booking on one stretch (fromSeq → toSeq) of a trip
 model RouteBooking {
   id             String             @id @default(uuid())
@@ -903,6 +924,8 @@ model RouteBooking {
   customerId     String?
   kind           String             @default("SEAT")
   source         String             @default("APP")
+  /// SHARED = pay per seat | WHOLE_VEHICLE = pay for all seats on stretch; party size in `seats`, empties stay fillable by partner
+  bookingMode    String             @default("SHARED")
   fromSeq        Int
   toSeq          Int
   seats          Int                @default(1)

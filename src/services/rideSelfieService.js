@@ -3,7 +3,9 @@
  *
  * Instant MULTI_CITY rides: both passenger + partner before Start trip.
  * Scheduled corridor / route trips: partner selfie before Start; each passenger
- * selfie before their board. Bus (public transport) is excluded.
+ * selfie before their board.
+ *
+ * Required only for car / auto (allow-list). Bike, e-rickshaw, bus never.
  *
  * Privacy: images never returned as shareable URLs; purged when the trip ends.
  */
@@ -14,7 +16,8 @@ const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
 
 const bad = (message, status = 400) => Object.assign(new Error(message), { status });
 const OPEN_FOR_SELFIE = ['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED'];
-const DEFAULT_EXCLUDE = ['bus'];
+const DEFAULT_ALLOW = ['car', 'auto', 'taxi', 'cab'];
+const DEFAULT_EXCLUDE = ['bus', 'bike', 'e-rick', 'erick', 'erickshaw'];
 
 function categorySlugOf(entity) {
   return String(
@@ -29,8 +32,21 @@ async function safetyCfg() {
   return settingsService.get('safety');
 }
 
+function allowSlugs(safety) {
+  const list = safety?.multiCitySelfieAllowSlugs;
+  if (Array.isArray(list) && list.length) return list.map((s) => String(s).toLowerCase());
+  return DEFAULT_ALLOW;
+}
+
 function excludedSlugs(safety) {
   return (safety?.multiCitySelfieExcludeSlugs || DEFAULT_EXCLUDE).map((s) => String(s).toLowerCase());
+}
+
+function categoryAllowsSelfie(entity, safety) {
+  const slug = categorySlugOf(entity);
+  if (!slug) return false;
+  if (excludedSlugs(safety).includes(slug)) return false;
+  return allowSlugs(safety).includes(slug);
 }
 
 /** Setting still named multiCity* for backwards compat — means other-city personal/shared */
@@ -38,20 +54,18 @@ function otherCitySelfieEnabled(safety) {
   return safety?.multiCitySelfieRequired !== false;
 }
 
-/** Instant MULTI_CITY ride (not CITY_RIDE / PARCEL) */
+/** Instant MULTI_CITY ride (not CITY_RIDE / PARCEL) — car/auto only */
 function isRequired(ride, safety) {
   if (!ride || ride.type !== 'MULTI_CITY') return false;
   if (!otherCitySelfieEnabled(safety)) return false;
-  if (excludedSlugs(safety).includes(categorySlugOf(ride))) return false;
-  return true;
+  return categoryAllowsSelfie(ride, safety);
 }
 
-/** Scheduled other-city route trip — same product family; bus excluded */
+/** Scheduled other-city route trip — car/auto only */
 function isRouteTripRequired(trip, safety) {
   if (!trip) return false;
   if (!otherCitySelfieEnabled(safety)) return false;
-  if (excludedSlugs(safety).includes(categorySlugOf(trip))) return false;
-  return true;
+  return categoryAllowsSelfie(trip, safety);
 }
 
 function gate(ride, safety) {

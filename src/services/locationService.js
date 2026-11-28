@@ -7,8 +7,11 @@ const prisma = require('../config/db');
 const redis = require('../config/redis');
 const locationStore = require('./locationStore');
 const config = require('../config');
+const settingsService = require('./settingsService');
+const notificationService = require('./notificationService');
 const {
   adaptivePingSeconds,
+  haversineKm,
   LOCATION_DB_SAMPLE_MS,
   LOCATION_HOT_MIN_MS,
 } = require('../lib/geo');
@@ -136,6 +139,11 @@ async function ingestPartnerLocation(driver, { lat, lng, heading, speed, rideId:
         at: new Date().toISOString(),
       });
     }
+
+    // Fire-and-forget: passenger push once when partner is within N km of pickup
+    notifyPartnerNearPickup(rideId, lat, lng).catch((e) =>
+      console.warn('[location] approach notify', rideId, e.message)
+    );
   }
 
   return {
@@ -149,7 +157,50 @@ async function ingestPartnerLocation(driver, { lat, lng, heading, speed, rideId:
   };
 }
 
+const NEAR_NOTIFY_STATUSES = ['ASSIGNED', 'DRIVER_ARRIVING'];
+
+/**
+ * Once per ride: push the passenger when the assigned partner is within
+ * rides.approachNotifyKm (default 3) of the pickup.
+ */
+async function notifyPartnerNearPickup(rideId, lat, lng) {
+  const ridesCfg = await settingsService.get('rides');
+  const radiusKm = Math.max(0.5, Number(ridesCfg.approachNotifyKm) || 3);
+  const ride = await prisma.ride.findUnique({
+    where: { id: rideId },
+    select: {
+      id: true,
+      status: true,
+      pickupLat: true,
+      pickupLng: true,
+      pickupAddress: true,
+      partnerNearNotifiedAt: true,
+      customer: { select: { userId: true } },
+    },
+  });
+  if (!ride || ride.partnerNearNotifiedAt) return;
+  if (!NEAR_NOTIFY_STATUSES.includes(ride.status)) return;
+  if (!Number.isFinite(ride.pickupLat) || !Number.isFinite(ride.pickupLng)) return;
+  if (haversineKm(lat, lng, ride.pickupLat, ride.pickupLng) > radiusKm) return;
+
+  const claimed = await prisma.ride.updateMany({
+    where: { id: rideId, partnerNearNotifiedAt: null, status: { in: NEAR_NOTIFY_STATUSES } },
+    data: { partnerNearNotifiedAt: new Date() },
+  });
+  if (!claimed.count || !ride.customer?.userId) return;
+
+  const kmLabel = radiusKm === 1 ? '1 km' : `${radiusKm} km`;
+  await notificationService.notifyUser(
+    ride.customer.userId,
+    'Partner is nearby',
+    `Your partner is within ${kmLabel} of ${ride.pickupAddress || 'pickup'}. Get ready.`,
+    { type: 'RIDE', rideId, status: ride.status, event: 'PARTNER_NEAR' },
+    { channelId: 'rides' }
+  );
+}
+
 module.exports = {
   ingestPartnerLocation,
   adaptivePingSeconds,
+  notifyPartnerNearPickup,
 };

@@ -1,4 +1,5 @@
-# Render free web service — demo env (NODE_ENV=development)
+# Render free web service — DEV / client-demo only (NODE_ENV=development)
+# Not for production APKs or AWS. Clients use .env.dev + eas "preview" (APP_ENV=dev).
 
 Do not set NODE_ENV=production on this demo: validateEnv blocks OTP_DEV_MODE, SMS console, CORS *, and missing S3.
 
