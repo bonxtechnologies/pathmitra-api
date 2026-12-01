@@ -12,6 +12,7 @@ const duesService = require('../services/duesService');
 const rideSelfieService = require('../services/rideSelfieService');
 const rideVoiceService = require('../services/rideVoiceService');
 const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
+const availablePartnersService = require('../services/availablePartnersService');
 
 const router = express.Router();
 
@@ -75,6 +76,22 @@ router.post('/estimate', authenticate, async (req, res, next) => {
     }
     return success(res, data);
   } catch (e) {
+    next(e);
+  }
+});
+
+/**
+ * Online + KYC-approved partners available in the passenger's city
+ * (city resolved from nearest PickupPoint to lat/lng).
+ */
+router.get('/available-count', authenticate, async (req, res, next) => {
+  try {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const out = await availablePartnersService.getAvailablePartnerCount({ lat, lng });
+    return success(res, out);
+  } catch (e) {
+    if (e.status === 400) return fail(res, e.message, 400);
     next(e);
   }
 });
