@@ -1478,6 +1478,72 @@ async function seedFixtures(catsBySlug) {
       }
     }
     console.log('Schedule marketplace seed: Telibandha → Sarsiwa bus/car/auto/bike trips (today + tomorrow)');
+
+    // Bilaspur → Raipur corridor (bus / car / auto)
+    const bilaspurPt =
+      allPoints.find((p) => /bilaspur new bus/i.test(p.name)) ||
+      allPoints.find((p) => /bilaspur/i.test(p.name));
+    const raipurPt =
+      allPoints.find((p) => /pandri/i.test(p.name)) ||
+      allPoints.find((p) => /raipur railway/i.test(p.name)) ||
+      telibandha;
+    const bhataparaPt = allPoints.find((p) => /bhatapara/i.test(p.name)) || null;
+
+    if (bilaspurPt && raipurPt) {
+      const brDepartures = [
+        { partner: muskan, hour: 7, min: 30, fare: 280, duration: 150, code: 'RTSBR-BUS-MSK' },
+        { partner: rajdhani, hour: 9, min: 15, fare: 320, duration: 145, code: 'RTSBR-BUS-RJD' },
+        { partner: shivani, hour: 18, min: 0, fare: 260, duration: 165, code: 'RTSBR-BUS-SHV' },
+        { partner: cabAc, hour: 8, min: 0, fare: 1850, duration: 130, code: 'RTSBR-CAR-AC' },
+        { partner: cabNonAc, hour: 11, min: 30, fare: 1450, duration: 140, code: 'RTSBR-CAR-NA' },
+        {
+          partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
+          hour: 6,
+          min: 45,
+          fare: 420,
+          duration: 160,
+          code: 'RTSBR-AUTO',
+        },
+      ];
+
+      for (const dayOffset of [0, 1]) {
+        for (const d of brDepartures) {
+          const departAt = new Date(day0.getTime() + dayOffset * 86400000);
+          departAt.setHours(d.hour, d.min, 0, 0);
+          if (dayOffset === 0 && departAt.getTime() < Date.now() + 20 * 60000) {
+            departAt.setTime(Date.now() + (75 + d.min) * 60000);
+          }
+          const viaMid = d.code.includes('RJD') && bhataparaPt;
+          const stops = viaMid
+            ? [
+                { seq: 0, point: bilaspurPt, offsetMin: 0, fareFromStart: 0 },
+                {
+                  seq: 1,
+                  point: bhataparaPt,
+                  offsetMin: Math.round(d.duration * 0.45),
+                  fareFromStart: Math.round(d.fare * 0.5),
+                },
+                { seq: 2, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
+              ]
+            : [
+                { seq: 0, point: bilaspurPt, offsetMin: 0, fareFromStart: 0 },
+                { seq: 1, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
+              ];
+          await ensureScheduleTrip({
+            code: `${d.code}${dayOffset === 0 ? '0' : '1'}`,
+            driverId: d.partner.driver.id,
+            vehicleId: d.partner.vehicle.id,
+            seatsTotal: d.partner.seatsHint,
+            standingTotal: d.code.includes('BUS-MSK') ? 10 : 0,
+            departAt,
+            fromCity: bilaspurPt.city,
+            toCity: raipurPt.city,
+            stops,
+          });
+        }
+      }
+      console.log('Schedule marketplace seed: Bilaspur → Raipur bus/car/auto trips (today + tomorrow)');
+    }
   }
 
   console.log('Fixtures:');
