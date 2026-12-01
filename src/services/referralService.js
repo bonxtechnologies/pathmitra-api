@@ -1,0 +1,265 @@
+const prisma = require('../config/db');
+const config = require('../config');
+const walletService = require('./walletService');
+
+const REWARD = Number(config.referrals?.rewardAmount ?? 200);
+const SHARE_BASE = String(config.referrals?.shareBaseUrl || 'https://pathmitra.in/ref').replace(/\/$/, '');
+
+const err = (message, status = 400) => Object.assign(new Error(message), { status });
+
+function randomCode(len = 7) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < len; i += 1) out += alphabet[Math.floor(Math.random() * alphabet.length)];
+  return out;
+}
+
+async function ensureReferralCode(userId) {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, referralCode: true } });
+  if (!user) throw err('User not found', 404);
+  if (user.referralCode) return user.referralCode;
+  for (let i = 0; i < 8; i += 1) {
+    const code = randomCode(7);
+    try {
+      await prisma.user.update({ where: { id: userId }, data: { referralCode: code } });
+      return code;
+    } catch {
+      /* unique collision — retry */
+    }
+  }
+  throw err('Could not allocate referral code', 500);
+}
+
+function shareUrl(code) {
+  return `${SHARE_BASE}/${encodeURIComponent(code)}`;
+}
+
+function publicFriend(row) {
+  const u = row.referee;
+  return {
+    id: row.id,
+    name: u?.name || 'Friend',
+    phoneMasked: u?.phone ? `•••• ${String(u.phone).slice(-4)}` : null,
+    status: row.status,
+    joinedAt: row.createdAt,
+    completedAt: row.completedAt,
+    rewardAmount: row.rewardAmount,
+  };
+}
+
+async function dashboard(userId) {
+  const code = await ensureReferralCode(userId);
+  const [friends, completedAgg, pendingCount] = await Promise.all([
+    prisma.referral.findMany({
+      where: { referrerId: userId },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+      include: { referee: { select: { id: true, name: true, phone: true } } },
+    }),
+    prisma.referral.aggregate({
+      where: { referrerId: userId, status: 'COMPLETED' },
+      _sum: { rewardAmount: true },
+      _count: true,
+    }),
+    prisma.referral.count({ where: { referrerId: userId, status: 'PENDING' } }),
+  ]);
+
+  const totalEarned = Number(completedAgg._sum.rewardAmount || 0);
+  const completedCount = completedAgg._count || 0;
+  const friendsAdded = friends.length;
+  const pendingAmount = Number((pendingCount * REWARD).toFixed(2));
+
+  return {
+    code,
+    shareUrl: shareUrl(code),
+    rewardAmount: REWARD,
+    stats: {
+      friendsAdded,
+      totalEarned,
+      paid: totalEarned,
+      pending: pendingAmount,
+      completedCount,
+      pendingCount,
+    },
+    recentFriends: friends.slice(0, 5).map(publicFriend),
+  };
+}
+
+async function listFriends(userId, status = 'ALL') {
+  const where = { referrerId: userId };
+  if (status === 'PENDING' || status === 'COMPLETED') where.status = status;
+  const rows = await prisma.referral.findMany({
+    where,
+    orderBy: { createdAt: 'desc' },
+    take: 100,
+    include: { referee: { select: { id: true, name: true, phone: true } } },
+  });
+  const [all, completed, pending] = await Promise.all([
+    prisma.referral.count({ where: { referrerId: userId } }),
+    prisma.referral.count({ where: { referrerId: userId, status: 'COMPLETED' } }),
+    prisma.referral.count({ where: { referrerId: userId, status: 'PENDING' } }),
+  ]);
+  return {
+    counts: { all, completed, pending },
+    friends: rows.map(publicFriend),
+  };
+}
+
+async function earnings(userId) {
+  const dash = await dashboard(userId);
+  const wallet = await walletService.ensureWallet(userId);
+  const txns = await prisma.walletTransaction.findMany({
+    where: { walletId: wallet.id, type: 'REFERRAL_CREDIT', amount: { gt: 0 } },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+  });
+
+  // Map credit notes → friend name when possible
+  const completed = await prisma.referral.findMany({
+    where: { referrerId: userId, status: 'COMPLETED' },
+    include: { referee: { select: { name: true } } },
+    orderBy: { completedAt: 'desc' },
+  });
+  const byTxn = Object.fromEntries(completed.filter((r) => r.creditTxnId).map((r) => [r.creditTxnId, r]));
+
+  const transactions = txns.map((t) => {
+    const ref = byTxn[t.id];
+    return {
+      id: t.id,
+      name: ref?.referee?.name || 'Referral reward',
+      label: 'Referral reward',
+      amount: Math.abs(Number(t.amount)),
+      at: t.createdAt,
+    };
+  });
+
+  const payouts = txns.map((t) => ({
+    id: `pay-${t.id}`,
+    title: 'Payout to Wallet',
+    subtitle: 'Ride credit · non-withdrawable',
+    amount: Math.abs(Number(t.amount)),
+    at: t.createdAt,
+  }));
+
+  return {
+    totalEarned: dash.stats.totalEarned,
+    paid: dash.stats.paid,
+    pending: dash.stats.pending,
+    transactions,
+    payouts,
+  };
+}
+
+/**
+ * Attach a new customer to a referrer by code. Creates PENDING referral.
+ */
+async function claimOnSignup(refereeId, referralCode) {
+  const code = String(referralCode || '').trim().toUpperCase();
+  if (!code) return null;
+  const referrer = await prisma.user.findFirst({
+    where: { referralCode: code, role: 'CUSTOMER', isActive: true },
+    select: { id: true },
+  });
+  if (!referrer) return null;
+  if (referrer.id === refereeId) return null;
+
+  const existing = await prisma.referral.findUnique({ where: { refereeId } });
+  if (existing) return existing;
+
+  try {
+    return await prisma.referral.create({
+      data: {
+        referrerId: referrer.id,
+        refereeId,
+        status: 'PENDING',
+        rewardAmount: REWARD,
+      },
+    });
+  } catch {
+    return prisma.referral.findUnique({ where: { refereeId } });
+  }
+}
+
+/**
+ * Complete PENDING referral for this referee (first ride or first top-up).
+ * Credits both wallets with ride-only REFERRAL_CREDIT.
+ */
+async function tryCompleteForReferee(refereeUserId, reason = 'activity') {
+  const row = await prisma.referral.findUnique({
+    where: { refereeId: refereeUserId },
+    include: {
+      referrer: { include: { wallet: true } },
+      referee: { include: { wallet: true } },
+    },
+  });
+  if (!row || row.status !== 'PENDING') return null;
+
+  const amount = Number(row.rewardAmount || REWARD);
+  const referrerWallet = await walletService.ensureWallet(row.referrerId);
+  const refereeWallet = await walletService.ensureWallet(row.refereeId);
+
+  return walletService.withLockedWallets([referrerWallet.id, refereeWallet.id], async (tx, locked) => {
+    const still = await tx.referral.findUnique({ where: { id: row.id } });
+    if (!still || still.status !== 'PENDING') return null;
+
+    const opts = { _locked: locked, rideOnly: true };
+    const referrerTxn = await walletService.creditInTx(
+      tx,
+      referrerWallet.id,
+      amount,
+      'REFERRAL_CREDIT',
+      null,
+      `Referral reward (${reason})`,
+      null,
+      null,
+      { ...opts, reference: `REF:${row.id}:referrer` }
+    );
+    const refereeTxn = await walletService.creditInTx(
+      tx,
+      refereeWallet.id,
+      amount,
+      'REFERRAL_CREDIT',
+      null,
+      `Welcome referral credit (${reason})`,
+      null,
+      null,
+      { ...opts, reference: `REF:${row.id}:referee` }
+    );
+
+    const updated = await tx.referral.update({
+      where: { id: row.id },
+      data: {
+        status: 'COMPLETED',
+        completedAt: new Date(),
+        creditTxnId: referrerTxn.id,
+        refereeCreditTxnId: refereeTxn.id,
+      },
+    });
+
+    // Notify referrer (best-effort via outbox if available)
+    try {
+      const outbox = require('./outboxService');
+      await outbox.add(tx, 'notify.user', {
+        userId: row.referrerId,
+        title: 'Referral reward',
+        body: `You earned ₹${amount} ride credit. A friend completed their first activity.`,
+        data: { type: 'REFERRAL', referralId: row.id },
+      });
+    } catch {
+      /* optional */
+    }
+
+    return updated;
+  });
+}
+
+module.exports = {
+  REWARD,
+  ensureReferralCode,
+  shareUrl,
+  dashboard,
+  listFriends,
+  earnings,
+  claimOnSignup,
+  tryCompleteForReferee,
+};

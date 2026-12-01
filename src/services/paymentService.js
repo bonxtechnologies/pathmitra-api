@@ -169,7 +169,16 @@ async function confirmTopup(userId, { paymentId, razorpayOrderId, razorpayPaymen
     throw bad('Payments are not configured', 503);
   }
 
-  return settleSuccess(payment, razorpayPaymentId || `pay_dev_${payment.id.slice(0, 8)}`, razorpaySignature || null);
+  const result = await settleSuccess(payment, razorpayPaymentId || `pay_dev_${payment.id.slice(0, 8)}`, razorpaySignature || null);
+
+  // Referral: first wallet top-up also completes PENDING invite
+  try {
+    await require('./referralService').tryCompleteForReferee(userId, 'wallet top-up');
+  } catch (e) {
+    console.warn('[referral] complete after topup failed:', e.message);
+  }
+
+  return result;
 }
 
 /** Razorpay webhook: payment.captured / order.paid / payment.failed / qr_code.credited */

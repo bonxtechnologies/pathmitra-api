@@ -38,14 +38,16 @@ async function sendOtp(phone, role = 'CUSTOMER') {
  * Customer / partner app login. Never creates or grants admin access.
  * Returns a short access token plus a refresh token bound to this device.
  */
-async function verifyOtp(phone, code, requestedRole = 'CUSTOMER', device = {}, io = null) {
+async function verifyOtp(phone, code, requestedRole = 'CUSTOMER', device = {}, io = null, extras = {}) {
   const role = appRole(requestedRole);
   await otpStore.verify(phone, code);
 
   let user = await prisma.user.findUnique({ where: { phone }, include: USER_INCLUDE });
   if (user && !user.isActive) throw err('This account has been suspended. Contact support.', 403);
 
+  let isNew = false;
   if (!user) {
+    isNew = true;
     user = await prisma.user.create({
       data: {
         phone,
@@ -69,6 +71,19 @@ async function verifyOtp(phone, code, requestedRole = 'CUSTOMER', device = {}, i
 
   // Role may have switched with the app — the next request must not see the old identity
   await authCache.forgetUser(user.id);
+
+  if (role === 'CUSTOMER') {
+    try {
+      const referralService = require('./referralService');
+      await referralService.ensureReferralCode(user.id);
+      if (isNew && extras.referralCode) {
+        await referralService.claimOnSignup(user.id, extras.referralCode);
+      }
+    } catch {
+      /* non-blocking */
+    }
+  }
+
   const tokens = await deviceSessionService.start(user, role, device, io);
   return { ...tokens, user };
 }

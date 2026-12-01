@@ -159,6 +159,7 @@ if (servesHttpApi()) {
   app.use('/api/route-trips', routeTripRoutes);
   app.use('/api/corridor', corridorRoutes);
   app.use('/api/safety', safetyRoutes);
+  app.use('/api/referrals', require('./routes/referrals'));
   app.use('/api', miscRoutes);
   app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'Not found' }));
 } else {

@@ -1546,11 +1546,94 @@ async function seedFixtures(catsBySlug) {
     }
   }
 
+  // Refer & earn seed for Rohit (9810011223)
+  {
+    const referralService = require('../src/services/referralService');
+    const walletService = require('../src/services/walletService');
+    const code = await referralService.ensureReferralCode(passenger.id);
+    await prisma.user.update({ where: { id: passenger.id }, data: { referralCode: code } }).catch(() => {});
+
+    const friendSpecs = [
+      { phone: '9810099001', name: 'Aarav Sharma', status: 'COMPLETED', daysAgo: 14 },
+      { phone: '9810099002', name: 'Neha Verma', status: 'PENDING', daysAgo: 15 },
+      { phone: '9810099003', name: 'Rahul Sahu', status: 'COMPLETED', daysAgo: 16 },
+      { phone: '9810099004', name: 'Pooja Patel', status: 'COMPLETED', daysAgo: 18 },
+      { phone: '9810099005', name: 'Aman Khan', status: 'PENDING', daysAgo: 20 },
+      { phone: '9810099006', name: 'Vikram Singh', status: 'COMPLETED', daysAgo: 22 },
+      { phone: '9810099007', name: 'Ishita Roy', status: 'COMPLETED', daysAgo: 24 },
+    ];
+    for (const spec of friendSpecs) {
+      const friend = await ensureUser({
+        phone: spec.phone,
+        name: spec.name,
+        role: 'CUSTOMER',
+        city: 'Bilaspur',
+      });
+      const joined = new Date(Date.now() - spec.daysAgo * 86400000);
+      const existing = await prisma.referral.findUnique({ where: { refereeId: friend.id } });
+      if (!existing) {
+        const reward = 200;
+        let creditTxnId = null;
+        if (spec.status === 'COMPLETED') {
+          const w = await walletService.ensureWallet(passenger.id);
+          const txn = await walletService.credit(
+            w.id,
+            reward,
+            'REFERRAL_CREDIT',
+            null,
+            `Referral reward · ${spec.name}`,
+            null,
+            null,
+            { reference: `seed-ref-${friend.id}`, rideOnly: true }
+          );
+          creditTxnId = txn.id;
+          await walletService.credit(
+            (await walletService.ensureWallet(friend.id)).id,
+            reward,
+            'REFERRAL_CREDIT',
+            null,
+            'Welcome referral credit',
+            null,
+            null,
+            { reference: `seed-ref-welcome-${friend.id}`, rideOnly: true }
+          );
+        }
+        await prisma.referral.create({
+          data: {
+            referrerId: passenger.id,
+            refereeId: friend.id,
+            status: spec.status,
+            rewardAmount: 200,
+            createdAt: joined,
+            completedAt: spec.status === 'COMPLETED' ? new Date(joined.getTime() + 86400000) : null,
+            creditTxnId,
+          },
+        });
+      }
+    }
+    const paidAgg = await prisma.referral.aggregate({
+      where: { referrerId: passenger.id, status: 'COMPLETED' },
+      _sum: { rewardAmount: true },
+    });
+    const referralPaid = Number(paidAgg._sum.rewardAmount || 0);
+    const rohitWallet = await prisma.wallet.findUnique({ where: { userId: passenger.id } });
+    if (rohitWallet) {
+      await prisma.wallet.update({
+        where: { id: rohitWallet.id },
+        data: {
+          balance: 500 + referralPaid,
+          rideOnlyBalance: referralPaid,
+        },
+      });
+    }
+    console.log(`  Referrals  code ${code} · seed friends for Rohit`);
+  }
+
   console.log('Fixtures:');
   console.log('  Admin      9999999999  (SUPER_ADMIN)');
   console.log('  KYC desk   9900011122  (verification permissions)');
   console.log('  Accountant 9900033344  (payouts + refunds)');
-  console.log('  Passenger  9810011223  (Rohit, ₹500 wallet)');
+  console.log('  Passenger  9810011223  (Rohit, ₹500 wallet + referral credits)');
   console.log('  Passenger  9810011334  (Anita, ₹200 wallet)');
   console.log('  Partner    9811122880  (Auto, APPROVED, online Bilaspur)');
   console.log('  Partner    9811122881  (Bike, APPROVED, online Bilaspur)');

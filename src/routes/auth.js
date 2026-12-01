@@ -35,9 +35,16 @@ router.post('/otp/send', canonicalPhone, otpSendIpLimiter, otpSendLimiter, async
 
 router.post('/otp/verify', canonicalPhone, authLimiter, async (req, res, next) => {
   try {
-    const { phone, code, role, deviceName, platform } = req.body;
+    const { phone, code, role, deviceName, platform, referralCode } = req.body;
     if (!phone || !code) return fail(res, 'Phone and code are required');
-    const data = await authService.verifyOtp(phone, code, role || 'CUSTOMER', { deviceName, platform, ip: req.ip }, req.app.get('io'));
+    const data = await authService.verifyOtp(
+      phone,
+      code,
+      role || 'CUSTOMER',
+      { deviceName, platform, ip: req.ip },
+      req.app.get('io'),
+      { referralCode }
+    );
     return success(res, data, 'Logged in');
   } catch (e) {
     next(e);

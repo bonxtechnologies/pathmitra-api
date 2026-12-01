@@ -28,7 +28,8 @@ async function getBalance(userId) {
  */
 async function lockWallet(tx, walletId) {
   const wallet = await tx.$queryRaw`
-    SELECT id, "userId", balance FROM "Wallet" WHERE id = ${walletId} FOR UPDATE
+    SELECT id, "userId", balance, COALESCE("rideOnlyBalance", 0) AS "rideOnlyBalance"
+    FROM "Wallet" WHERE id = ${walletId} FOR UPDATE
   `;
   const row = Array.isArray(wallet) ? wallet[0] : wallet;
   if (!row) throw Object.assign(new Error('Wallet not found'), { status: 404 });
@@ -83,9 +84,18 @@ async function creditInTx(tx, walletId, amount, type, rideId = null, notes = nul
   if (existing) return existing;
 
   const balanceAfter = Number((Number(row.balance) + Number(amount)).toFixed(2));
-  await tx.wallet.update({ where: { id: walletId }, data: { balance: balanceAfter } });
+  const rideOnly = opts.rideOnly || type === 'REFERRAL_CREDIT';
+  const rideOnlyAfter = rideOnly
+    ? Number((Number(row.rideOnlyBalance || 0) + Number(amount)).toFixed(2))
+    : Number(row.rideOnlyBalance || 0);
+  await tx.wallet.update({
+    where: { id: walletId },
+    data: { balance: balanceAfter, ...(rideOnly ? { rideOnlyBalance: rideOnlyAfter } : {}) },
+  });
   // Keep in-memory lock snapshot fresh for further moves in the same txn
-  if (opts._locked) opts._locked[walletId] = { ...row, balance: balanceAfter };
+  if (opts._locked) {
+    opts._locked[walletId] = { ...row, balance: balanceAfter, rideOnlyBalance: rideOnlyAfter };
+  }
 
   const txn = await tx.walletTransaction.create({
     data: {
@@ -118,8 +128,17 @@ async function debitInTx(tx, walletId, amount, type, rideId = null, notes = null
   }
 
   const balanceAfter = Number((Number(row.balance) - Number(amount)).toFixed(2));
-  await tx.wallet.update({ where: { id: walletId }, data: { balance: balanceAfter } });
-  if (opts._locked) opts._locked[walletId] = { ...row, balance: balanceAfter };
+  // Spend ride-only credits first on ride debits
+  let rideOnlyAfter = Number(row.rideOnlyBalance || 0);
+  if (type === 'RIDE_DEBIT' || opts.spendRideOnly) {
+    const fromRideOnly = Math.min(rideOnlyAfter, Number(amount));
+    rideOnlyAfter = Number((rideOnlyAfter - fromRideOnly).toFixed(2));
+  }
+  await tx.wallet.update({
+    where: { id: walletId },
+    data: { balance: balanceAfter, rideOnlyBalance: rideOnlyAfter },
+  });
+  if (opts._locked) opts._locked[walletId] = { ...row, balance: balanceAfter, rideOnlyBalance: rideOnlyAfter };
 
   const txn = await tx.walletTransaction.create({
     data: {

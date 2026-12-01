@@ -477,6 +477,17 @@ async function completeRide(rideId) {
   }
 
   await settleRide(ride, { finalFare, commissionPct, commissionAmt, driverEarning });
+
+  // Referral: first completed ride for the passenger completes PENDING invite
+  try {
+    const customerUserId = ride.customer?.userId || updated?.customer?.userId;
+    if (customerUserId) {
+      await require('./referralService').tryCompleteForReferee(customerUserId, 'first ride');
+    }
+  } catch (e) {
+    console.warn('[referral] complete after ride failed:', e.message);
+  }
+
   return updated;
 }
 

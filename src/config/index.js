@@ -125,6 +125,11 @@ module.exports = {
   payouts: {
     minWithdrawal: Number(process.env.MIN_WITHDRAWAL || '1000'),
   },
+  /** Passenger refer & earn (ride-only wallet credit) */
+  referrals: {
+    rewardAmount: Number(process.env.REFERRAL_REWARD || '200'),
+    shareBaseUrl: process.env.REFERRAL_SHARE_BASE || 'https://pathmitra.in/ref',
+  },
   /** Comma-separated phones allowed to create the first SUPER_ADMIN via admin OTP login */
   adminBootstrapPhones: String(process.env.ADMIN_BOOTSTRAP_PHONES || '')
     .split(',')
