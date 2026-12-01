@@ -200,7 +200,18 @@ function publicTripCard(t, stretch, s, { reveal = false, rating = null, routeTri
       from: t.stops[0].name,
       to: t.stops[t.stops.length - 1].name,
       cities: [...new Set(t.stops.map((x) => x.city).filter(Boolean))],
-      stops: t.stops.map((x) => ({ seq: x.seq, name: x.name, city: x.city, lat: x.lat, lng: x.lng })),
+      stops: t.stops.map((x) => ({
+        seq: x.seq,
+        name: x.name,
+        city: x.city,
+        lat: x.lat,
+        lng: x.lng,
+        offsetMin: x.offsetMin,
+        scheduledAt: x.scheduledAt,
+        eta: x.scheduledAt
+          ? new Date(new Date(x.scheduledAt).getTime() + (t.delayMin || 0) * 60000)
+          : null,
+      })),
     },
     fare: {
       publishedPerSeat: publishedFare,
