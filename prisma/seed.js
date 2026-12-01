@@ -122,6 +122,7 @@ const pickupPoints = [
   { name: 'Raipur Pandri Bus Stand', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2465, lng: 81.661 },
   { name: 'Raipur Railway Station', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.258, lng: 81.629 },
   { name: 'Telibandha', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2418, lng: 81.6542 },
+  { name: 'Sarsiwa', city: 'Sarsiwa', state: 'Chhattisgarh', corridor: 'Raipur–Sarsiwa', lat: 21.3524, lng: 82.4186 },
   { name: 'GE Road', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2355, lng: 81.6488 },
   { name: 'Magneto The Mall', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2324, lng: 81.6631 },
   { name: 'VIP Road', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2512, lng: 81.6415 },
@@ -347,8 +348,15 @@ async function seedFixtures(catsBySlug) {
         year: 2022,
         isCommercial: true,
         isActive: true,
+        isAc: null,
+        seatingType: null,
+        operatorName: 'Ramesh Auto',
       },
     }));
+  await prisma.vehicle.update({
+    where: { id: autoVehicle.id },
+    data: { isAc: null, seatingType: null, operatorName: autoVehicle.operatorName || 'Ramesh Auto' },
+  });
 
   const bikeVehicle =
     (await prisma.vehicle.findFirst({ where: { plateNumber: 'CG10BK5678' } })) ||
@@ -363,8 +371,15 @@ async function seedFixtures(catsBySlug) {
         year: 2021,
         isCommercial: true,
         isActive: true,
+        isAc: null,
+        seatingType: null,
+        operatorName: 'Suresh Bike',
       },
     }));
+  await prisma.vehicle.update({
+    where: { id: bikeVehicle.id },
+    data: { isAc: null, seatingType: null, operatorName: bikeVehicle.operatorName || 'Suresh Bike' },
+  });
 
   // Pending car partner → UNDER_REVIEW with full docs (KYC Approvals queue)
   const pendingDriver = await prisma.driver.update({
@@ -571,14 +586,23 @@ async function seedFixtures(catsBySlug) {
     create: {
       key: 'announcement',
       value: {
-        active: true,
-        text: 'Welcome to Path Mitra — city rides, shared seats and parcels across Chhattisgarh.',
-        link: '/services',
+        active: false,
+        text: '',
+        link: '',
         tone: 'info',
-        places: ['web', 'passenger', 'partner'],
+        places: [],
       },
     },
-    update: {},
+    // Clear the old seeded “Welcome to Path Mitra” banner on re-seed
+    update: {
+      value: {
+        active: false,
+        text: '',
+        link: '',
+        tone: 'info',
+        places: [],
+      },
+    },
   });
   await prisma.systemSetting.upsert({
     where: { key: 'approvals' },
@@ -1185,6 +1209,277 @@ async function seedFixtures(catsBySlug) {
     });
   }
 
+  // ——— Schedule marketplace demo: Telibandha → Sarsiwa (bus / car / auto / bike) ———
+  const busCat = catsBySlug.bus;
+  const allPoints = await prisma.pickupPoint.findMany();
+  const telibandha = allPoints.find((p) => /telibandha/i.test(p.name)) || null;
+  const sarsiwa =
+    allPoints.find((p) => /sarsiwa/i.test(p.name)) ||
+    (await prisma.pickupPoint.create({
+      data: {
+        name: 'Sarsiwa',
+        city: 'Sarsiwa',
+        state: 'Chhattisgarh',
+        corridor: 'Raipur–Sarsiwa',
+        lat: 21.3524,
+        lng: 82.4186,
+      },
+    }));
+  const bhilai = allPoints.find((p) => /bhilai|supela/i.test(p.name)) || null;
+
+  async function ensurePartnerVehicle({
+    phone,
+    name,
+    city,
+    plate,
+    categoryId,
+    make,
+    model,
+    color,
+    seatsHint,
+    isAc,
+    seatingType,
+    operatorName,
+    lat,
+    lng,
+  }) {
+    const u = await ensureUser({ phone, name, role: 'DRIVER', city });
+    const driver = await prisma.driver.update({
+      where: { id: u.driver.id },
+      data: {
+        kycStatus: 'APPROVED',
+        kycSubmittedAt: new Date(),
+        isOnline: true,
+        currentLat: lat,
+        currentLng: lng,
+        lastLocationAt: new Date(),
+        city,
+        bankAccountName: name,
+        bankAccountNo: `9${phone.slice(-11)}`.slice(0, 12),
+        bankIfsc: 'SBIN0009999',
+      },
+    });
+    let vehicle = await prisma.vehicle.findFirst({ where: { plateNumber: plate } });
+    if (!vehicle) {
+      vehicle = await prisma.vehicle.create({
+        data: {
+          driverId: driver.id,
+          categoryId,
+          make,
+          model,
+          color,
+          plateNumber: plate,
+          year: 2022,
+          isCommercial: true,
+          isActive: true,
+          isAc,
+          seatingType,
+          operatorName,
+        },
+      });
+    } else {
+      vehicle = await prisma.vehicle.update({
+        where: { id: vehicle.id },
+        data: { isAc, seatingType, operatorName, categoryId, make, model, color, isActive: true },
+      });
+    }
+    return { driver, vehicle, seatsHint };
+  }
+
+  async function ensureScheduleTrip({
+    code,
+    driverId,
+    vehicleId,
+    seatsTotal,
+    standingTotal = 0,
+    departAt,
+    fromCity,
+    toCity,
+    stops,
+  }) {
+    const existing = await prisma.routeTrip.findFirst({
+      where: { tripNumber: code },
+      include: { stops: true },
+    });
+    if (existing) return existing;
+    return prisma.routeTrip.create({
+      data: {
+        tripNumber: code,
+        driverId,
+        vehicleId,
+        status: 'SCHEDULED',
+        seatsTotal,
+        standingTotal,
+        departAt,
+        fromCity,
+        toCity,
+        acceptParcels: true,
+        stops: {
+          create: stops.map((s) => ({
+            seq: s.seq,
+            pointId: s.point.id,
+            name: s.point.name,
+            city: s.point.city,
+            lat: s.point.lat,
+            lng: s.point.lng,
+            offsetMin: s.offsetMin,
+            fareFromStart: s.fareFromStart,
+            scheduledAt: new Date(departAt.getTime() + s.offsetMin * 60000),
+          })),
+        },
+      },
+    });
+  }
+
+  if (telibandha && sarsiwa && busCat && carCat) {
+    const muskan = await ensurePartnerVehicle({
+      phone: '9811122890',
+      name: 'Muskan Travels',
+      city: 'Raipur',
+      plate: 'CG04BUS001',
+      categoryId: busCat.id,
+      make: 'Ashok Leyland',
+      model: 'Bus',
+      color: 'White',
+      seatsHint: 51,
+      isAc: true,
+      seatingType: 'SEATER',
+      operatorName: 'Muskan Travels',
+      lat: telibandha.lat,
+      lng: telibandha.lng,
+    });
+    const rajdhani = await ensurePartnerVehicle({
+      phone: '9811122891',
+      name: 'Rajdhani Travels',
+      city: 'Raipur',
+      plate: 'CG04BUS002',
+      categoryId: busCat.id,
+      make: 'Tata',
+      model: 'Bus',
+      color: 'Cream',
+      seatsHint: 40,
+      isAc: true,
+      seatingType: 'SEATER',
+      operatorName: 'Rajdhani Travels',
+      lat: telibandha.lat,
+      lng: telibandha.lng,
+    });
+    const shivani = await ensurePartnerVehicle({
+      phone: '9811122892',
+      name: 'Shivani Travels',
+      city: 'Raipur',
+      plate: 'CG04BUS003',
+      categoryId: busCat.id,
+      make: 'Volvo',
+      model: 'Multi-Axle',
+      color: 'Blue',
+      seatsHint: 36,
+      isAc: false,
+      seatingType: 'SLEEPER',
+      operatorName: 'Shivani Travels',
+      lat: telibandha.lat,
+      lng: telibandha.lng,
+    });
+    const cabAc = await ensurePartnerVehicle({
+      phone: '9811122893',
+      name: 'Path Cab AC',
+      city: 'Raipur',
+      plate: 'CG04CAR801',
+      categoryId: carCat.id,
+      make: 'Maruti',
+      model: 'Ertiga',
+      color: 'White',
+      seatsHint: 6,
+      isAc: true,
+      seatingType: 'SEATER',
+      operatorName: 'City Cab AC',
+      lat: telibandha.lat,
+      lng: telibandha.lng,
+    });
+    const cabNonAc = await ensurePartnerVehicle({
+      phone: '9811122894',
+      name: 'Path Cab NonAC',
+      city: 'Raipur',
+      plate: 'CG04CAR802',
+      categoryId: carCat.id,
+      make: 'Hyundai',
+      model: 'Aura',
+      color: 'Silver',
+      seatsHint: 4,
+      isAc: false,
+      seatingType: 'SEATER',
+      operatorName: 'Economy Cab',
+      lat: telibandha.lat,
+      lng: telibandha.lng,
+    });
+
+    const day0 = new Date();
+    day0.setHours(0, 0, 0, 0);
+    const departures = [
+      { partner: muskan, hour: 13, min: 38, fare: 400, duration: 162, code: 'RTSBUS-MSK-A' },
+      { partner: rajdhani, hour: 14, min: 10, fare: 450, duration: 150, code: 'RTSBUS-RJD-A' },
+      { partner: shivani, hour: 16, min: 0, fare: 380, duration: 180, code: 'RTSBUS-SHV-A' },
+      { partner: cabAc, hour: 12, min: 30, fare: 980, duration: 140, code: 'RTSCAR-AC-A' },
+      { partner: cabNonAc, hour: 15, min: 15, fare: 720, duration: 155, code: 'RTSCAR-NA-A' },
+      {
+        partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
+        hour: 11,
+        min: 45,
+        fare: 320,
+        duration: 170,
+        code: 'RTSAUTO-A',
+      },
+      {
+        partner: { driver: bikeDriver, vehicle: bikeVehicle, seatsHint: 1 },
+        hour: 10,
+        min: 20,
+        fare: 250,
+        duration: 165,
+        code: 'RTSBIKE-A',
+      },
+    ];
+
+    for (const dayOffset of [0, 1]) {
+      for (const d of departures) {
+        const departAt = new Date(day0.getTime() + dayOffset * 86400000);
+        departAt.setHours(d.hour, d.min, 0, 0);
+        if (dayOffset === 0 && departAt.getTime() < Date.now() + 20 * 60000) {
+          departAt.setTime(Date.now() + (90 + d.min) * 60000);
+        }
+        // Direct stretch Telibandha → Sarsiwa (Direct badge). One via Bhilai for variety.
+        const via = d.code.includes('SHV') && bhilai;
+        const stops = via
+          ? [
+              { seq: 0, point: telibandha, offsetMin: 0, fareFromStart: 0 },
+              {
+                seq: 1,
+                point: bhilai,
+                offsetMin: Math.round(d.duration * 0.45),
+                fareFromStart: Math.round(d.fare * 0.55),
+              },
+              { seq: 2, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
+            ]
+          : [
+              { seq: 0, point: telibandha, offsetMin: 0, fareFromStart: 0 },
+              { seq: 1, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
+            ];
+        const code = `${d.code}${dayOffset === 0 ? '0' : '1'}`;
+        await ensureScheduleTrip({
+          code,
+          driverId: d.partner.driver.id,
+          vehicleId: d.partner.vehicle.id,
+          seatsTotal: d.partner.seatsHint,
+          standingTotal: String(d.partner.vehicle.operatorName || '').toLowerCase().includes('muskan') ? 8 : 0,
+          departAt,
+          fromCity: telibandha.city,
+          toCity: sarsiwa.city,
+          stops,
+        });
+      }
+    }
+    console.log('Schedule marketplace seed: Telibandha → Sarsiwa bus/car/auto/bike trips (today + tomorrow)');
+  }
+
   console.log('Fixtures:');
   console.log('  Admin      9999999999  (SUPER_ADMIN)');
   console.log('  KYC desk   9900011122  (verification permissions)');
@@ -1195,6 +1490,8 @@ async function seedFixtures(catsBySlug) {
   console.log('  Partner    9811122881  (Bike, APPROVED, online Bilaspur)');
   console.log('  Partner    9811122882  (Car, UNDER_REVIEW — Approvals queue)');
   console.log('  Partner    9811122883  (Auto, REUPLOAD_REQUIRED)');
+  console.log('  Bus ops    9811122890–92  (Muskan / Rajdhani / Shivani)');
+  console.log('  Cab ops    9811122893–94  (AC / Non-AC car corridor)');
   console.log('  Coupons    WELCOME50, PATH10, WEEKEND25');
   console.log('  CRM data   withdrawals, complaints, SOS, live rides');
   console.log('  Heatmap    Bilaspur + Raipur demand cells (re-seed refreshes timestamps)');

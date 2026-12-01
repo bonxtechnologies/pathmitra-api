@@ -113,35 +113,86 @@ const round2 = (n) => Number(Number(n || 0).toFixed(2));
 
 // ---------- Capacity ----------
 
-/** used[leg] seats and parcel kg for open bookings */
+function isStandingBooking(b) {
+  return b && b.kind !== 'PARCEL' && String(b.accommodation || 'SEAT').toUpperCase() === 'STANDING';
+}
+
+function isBusTrip(trip) {
+  const slug = String(trip?.vehicle?.category?.slug || trip?.category?.slug || '').toLowerCase();
+  return slug === 'bus';
+}
+
+/** used[leg] seated seats, standing spots, and parcel kg for open bookings */
 function legUsage(trip) {
   const legs = Math.max(0, trip.stops.length - 1);
   const seats = Array(legs).fill(0);
+  const standing = Array(legs).fill(0);
   const kg = Array(legs).fill(0);
   for (const b of trip.bookings || []) {
     if (!SEAT_USING.includes(b.status)) continue;
     for (let i = b.fromSeq; i < b.toSeq && i < legs; i += 1) {
       if (b.kind === 'PARCEL') kg[i] += Number(b.parcelWeightKg) || 0;
+      else if (isStandingBooking(b)) standing[i] += Math.max(1, Number(b.seats) || 1);
       else seats[i] += b.seats;
     }
   }
-  return { seats, kg };
+  return { seats, standing, kg };
 }
 
 function availability(trip, fromSeq, toSeq) {
-  const { seats, kg } = legUsage(trip);
+  const { seats, standing, kg } = legUsage(trip);
   let maxSeats = 0;
+  let maxStanding = 0;
   let maxKg = 0;
   for (let i = fromSeq; i < toSeq; i += 1) {
     maxSeats = Math.max(maxSeats, seats[i] || 0);
+    maxStanding = Math.max(maxStanding, standing[i] || 0);
     maxKg = Math.max(maxKg, kg[i] || 0);
   }
   const waitlist = (trip.bookings || []).filter((b) => b.status === 'WAITLIST' && b.kind === 'SEAT' && b.fromSeq < toSeq && b.toSeq > fromSeq).length;
+  const standingTotal = Math.max(0, Number(trip.standingTotal) || 0);
   return {
     seatsLeft: Math.max(0, trip.seatsTotal - maxSeats),
+    standingLeft: Math.max(0, standingTotal - maxStanding),
+    standingTotal,
     parcelKgLeft: trip.acceptParcels ? Math.max(0, round2(trip.parcelCapacityKg - maxKg)) : 0,
     waitlist,
   };
+}
+
+/** Normalize accommodation — STANDING only on bus trips */
+function resolveAccommodation(trip, raw, { allowStanding = true } = {}) {
+  const acc = String(raw || 'SEAT').toUpperCase() === 'STANDING' ? 'STANDING' : 'SEAT';
+  if (acc === 'STANDING') {
+    if (!allowStanding || !isBusTrip(trip)) {
+      throw bad('Travel without a seat is only available on bus trips', 400);
+    }
+    if (!(Number(trip.standingTotal) > 0)) {
+      throw bad('This bus is not offering space without a seat', 409);
+    }
+  }
+  return acc;
+}
+
+/**
+ * ETA minutes until vehicle reaches a stop.
+ * Prefer live GPS when fresh; else scheduled time + delay.
+ */
+function etaMinutesToStop(trip, stop) {
+  const now = Date.now();
+  if (stop.departedAt) return -1;
+  const gpsAge = trip.lastLocationAt ? now - new Date(trip.lastLocationAt).getTime() : Infinity;
+  if (
+    Number.isFinite(trip.currentLat)
+    && Number.isFinite(trip.currentLng)
+    && gpsAge < 10 * 60_000
+  ) {
+    const distKm = haversineKm(trip.currentLat, trip.currentLng, stop.lat, stop.lng);
+    const speed = AVG_HIGHWAY_KMH;
+    return Math.max(0, Math.round((distKm / speed) * 60));
+  }
+  const eta = stopEta(stop, trip.delayMin || 0).getTime();
+  return Math.round((eta - now) / 60000);
 }
 
 // ---------- Wallet inside a transaction ----------
@@ -170,7 +221,12 @@ async function lockTrip(tx, tripId) {
   await tx.$queryRaw`SELECT id FROM "RouteTrip" WHERE id = ${tripId} FOR UPDATE`;
   const trip = await tx.routeTrip.findUnique({
     where: { id: tripId },
-    include: { stops: { orderBy: { seq: 'asc' } }, bookings: true, driver: true },
+    include: {
+      stops: { orderBy: { seq: 'asc' } },
+      bookings: true,
+      driver: true,
+      vehicle: { include: { category: true } },
+    },
   });
   if (!trip) throw bad('Trip not found', 404);
   return trip;
@@ -578,7 +634,10 @@ function publicSettings(s) {
     flexiblePinRadiusKm: Number(s.flexiblePinRadiusKm) || 3,
     flexiblePinCategories: Array.isArray(s.flexiblePinCategories) ? s.flexiblePinCategories : ['bike', 'auto', 'e-rick'],
     boardRadiusKm: Number(s.boardRadiusKm) || 8,
-    approachNotifyKm: Number(s.approachNotifyKm) || 1,
+    approachNotifyKm: Number(s.approachNotifyKm) || 3,
+    nearNowMaxMin: Number(s.nearNowMaxMin) || 30,
+    standingFareFactor: Number(s.standingFareFactor) || 0.7,
+    maxStanding: Number(s.maxStanding) || 20,
     requestTtlMin: Number(s.requestTtlMin) || 30,
   };
 }
@@ -618,15 +677,20 @@ async function overlaps(driverId, departAt, durationMin, excludeId = null) {
   return trips.find((t) => new Date(t.departAt.getTime() + (t.stops[0]?.offsetMin || 0) * 60000) > departAt) || null;
 }
 
-async function createTrip({ driver, vehicle, departAt, seats, stops, opts, scheduleId = null }) {
+async function createTrip({ driver, vehicle, departAt, seats, standing, stops, opts, scheduleId = null }) {
   const first = stops[0].point;
   const last = stops[stops.length - 1].point;
+  const isBus = String(vehicle.category?.slug || '').toLowerCase() === 'bus';
+  const standingTotal = isBus
+    ? Math.max(0, Math.min(Number(opts.maxStanding) || 50, Math.round(Number(standing) || 0)))
+    : 0;
   const data = {
     tripNumber: tripNumber(departAt),
     driverId: driver.id,
     vehicleId: vehicle.id,
     scheduleId,
     seatsTotal: seats,
+    standingTotal,
     departAt,
     fromCity: first.city,
     toCity: last.city,
@@ -656,6 +720,11 @@ async function publish(user, body = {}) {
   const driver = await assertPartnerReady(user);
   const seats = Math.round(Number(body.seats));
   const vehicle = await assertVehicle(driver, body.vehicleId, seats, s);
+  const isBus = String(vehicle.category?.slug || '').toLowerCase() === 'bus';
+  const standing = isBus ? Math.max(0, Math.round(Number(body.standingTotal ?? body.standing) || 0)) : 0;
+  if (isBus && standing > (Number(s.maxStanding) || 20)) {
+    throw bad(`Standing capacity cannot exceed ${s.maxStanding} for bus`);
+  }
   const departAt = new Date(body.departAt);
   if (Number.isNaN(departAt.getTime())) throw bad('Choose the departure date and time');
   if (departAt.getTime() < Date.now() + MIN_LEAD_MIN * 60000) throw bad(`Departure must be at least ${MIN_LEAD_MIN} minutes from now`);
@@ -667,6 +736,7 @@ async function publish(user, body = {}) {
     parcelCapacityKg: body.parcelCapacityKg,
     womenOnly: Boolean(body.womenOnly),
     notes: body.notes,
+    maxStanding: s.maxStanding,
   };
 
   const days = Array.isArray(body.repeatDays) ? [...new Set(body.repeatDays.map(Number))].filter((d) => d >= 0 && d <= 6) : [];
@@ -678,6 +748,7 @@ async function publish(user, body = {}) {
         departTime: hhmm(departAt),
         days,
         seatsTotal: seats,
+        standingTotal: standing,
         stops: stops.map((x) => ({ pointId: x.point.id, offsetMin: x.offsetMin, fareFromStart: x.fareFromStart })),
         acceptParcels: opts.acceptParcels !== false,
         parcelCapacityKg: Math.max(0, Math.min(200, Number(opts.parcelCapacityKg) || 20)),
@@ -692,7 +763,7 @@ async function publish(user, body = {}) {
 
   const clash = await overlaps(driver.id, departAt, duration);
   if (clash) throw bad(`This overlaps your trip ${clash.tripNumber}`, 409);
-  const trip = await createTrip({ driver, vehicle, departAt, seats, stops, opts });
+  const trip = await createTrip({ driver, vehicle, departAt, seats, standing, stops, opts });
   return { trip };
 }
 
@@ -700,7 +771,7 @@ async function publish(user, body = {}) {
 async function materializeSchedule(scheduleId, { from = new Date() } = {}) {
   const schedule = await prisma.routeSchedule.findUnique({
     where: { id: scheduleId },
-    include: { driver: true, vehicle: true },
+    include: { driver: true, vehicle: { include: { category: true } } },
   });
   if (!schedule?.isActive) return [];
   const s = await settingsService.get('routeTrips');
@@ -732,8 +803,9 @@ async function materializeSchedule(scheduleId, { from = new Date() } = {}) {
         vehicle: schedule.vehicle,
         departAt,
         seats: schedule.seatsTotal,
+        standing: schedule.standingTotal || 0,
         stops,
-        opts: schedule,
+        opts: { ...schedule, maxStanding: s.maxStanding },
         scheduleId,
       }));
     } catch (e) {
@@ -788,6 +860,7 @@ async function partnerTrips(user, { scope = 'upcoming' } = {}) {
         status: t.status,
         departAt: t.departAt,
         seatsTotal: t.seatsTotal,
+        standingTotal: t.standingTotal || 0,
         busiestLegSeats: seats.length ? Math.max(...seats) : 0,
         bookings: open.filter((b) => b.kind === 'SEAT' && b.status !== 'WAITLIST').length,
         parcels: open.filter((b) => b.kind === 'PARCEL').length,
@@ -827,6 +900,7 @@ async function manifest(user, id) {
       code: safe.code,
       kind: safe.kind,
       source: safe.source,
+      accommodation: safe.accommodation || 'SEAT',
       seats: safe.seats,
       status: safe.status,
       fromSeq: safe.fromSeq,
@@ -853,6 +927,7 @@ async function manifest(user, id) {
     status: trip.status,
     departAt: trip.departAt,
     seatsTotal: trip.seatsTotal,
+    standingTotal: trip.standingTotal || 0,
     delayMin: trip.delayMin,
     acceptParcels: trip.acceptParcels,
     parcelCapacityKg: trip.parcelCapacityKg,
@@ -868,6 +943,7 @@ async function manifest(user, id) {
       boarding: live.filter((b) => b.fromSeq === x.seq && b.status !== 'WAITLIST').map(row),
       dropping: live.filter((b) => b.toSeq === x.seq && b.status !== 'WAITLIST').map(row),
       seatsOnboardAfter: i < usage.seats.length ? usage.seats[i] : 0,
+      standingOnboardAfter: i < usage.standing.length ? usage.standing[i] : 0,
     })),
     waitlist: live.filter((b) => b.status === 'WAITLIST').map(row),
   };
@@ -942,8 +1018,11 @@ async function search(user, q = {}) {
       walkFromStopKm: Number(best.walkB.toFixed(1)),
       durationMin: best.b.offsetMin - best.a.offsetMin,
       farePerSeat: stretchFare,
+      fareStandingPerSpot: Math.round(stretchFare * (Number(s.standingFareFactor) || 0.7)),
       fare: kind === 'PARCEL' ? parcelFare(stretchKm, weight, s) : stretchFare * seats,
       seatsTotal: t.seatsTotal,
+      standingTotal: t.standingTotal || 0,
+      isBus: isBusTrip(t),
       ...avail,
       route: { from: t.stops[0].name, to: t.stops[t.stops.length - 1].name, stops: t.stops.length },
       partner: { name: t.driver.user?.name || 'Partner', ...ratings[t.driverId] },
@@ -989,6 +1068,9 @@ async function tripForPassenger(user, id, { from, to, kind, weightKg } = {}) {
     acceptParcels: t.acceptParcels,
     notes: t.notes,
     seatsTotal: t.seatsTotal,
+    standingTotal: t.standingTotal || 0,
+    standingFareFactor: Number(s.standingFareFactor) || 0.7,
+    isBus: isBusTrip(t),
     stops: t.stops.map((x) => publicStop(x, t.delayMin)),
     segment,
     kind: kind === 'PARCEL' ? 'PARCEL' : 'SEAT',
@@ -1003,10 +1085,11 @@ async function book(user, tripId, body = {}) {
   const s = await settingsService.get('routeTrips');
   const kind = body.kind === 'PARCEL' ? 'PARCEL' : 'SEAT';
   /**
-   * SHARED — pay per seat for `seats` (party size).
+   * SHARED — pay per seat (or standing spot) for `seats` (party size).
    * WHOLE_VEHICLE — pay for all seats on the stretch (private charter fare) but only
    * occupy `seats` (party size). Empty seats stay free for the partner to fill
    * (app / offline) so multi-city trips keep filling empty seats.
+   * STANDING accommodation — bus only; fare = seated × standingFareFactor; no waitlist.
    */
   const bookingMode =
     kind === 'SEAT' && String(body.bookingMode || body.mode || '').toUpperCase() === 'WHOLE_VEHICLE'
@@ -1036,6 +1119,12 @@ async function book(user, tripId, body = {}) {
     if (trip.womenOnly && user.customer?.gender !== 'FEMALE') {
       throw bad('This trip is women-only. Set your gender to Female in Profile to book.', 403);
     }
+    const accommodation = kind === 'SEAT'
+      ? resolveAccommodation(trip, body.accommodation || (body.withoutSeat ? 'STANDING' : 'SEAT'))
+      : 'SEAT';
+    if (accommodation === 'STANDING' && bookingMode === 'WHOLE_VEHICLE') {
+      throw bad('Whole-vehicle booking is for seats only', 400);
+    }
     if (kind === 'SEAT') {
       const dup = trip.bookings.find((b) => b.customerId === user.customer.id && b.kind === 'SEAT' && OPEN_BOOKING.includes(b.status));
       if (dup) throw bad(`You already have booking ${dup.code} on this trip`, 409);
@@ -1043,7 +1132,16 @@ async function book(user, tripId, body = {}) {
 
     const avail = availability(trip, fromSeq, toSeq);
     let status = 'CONFIRMED';
-    if (kind === 'SEAT' && avail.seatsLeft < seats) {
+    if (kind === 'SEAT' && accommodation === 'STANDING') {
+      if (avail.standingLeft < seats) {
+        throw bad(
+          avail.standingLeft
+            ? `Only ${avail.standingLeft} spot(s) left without a seat on this stretch`
+            : 'No space without a seat on this stretch',
+          409
+        );
+      }
+    } else if (kind === 'SEAT' && avail.seatsLeft < seats) {
       if (!body.joinWaitlist) throw bad(avail.seatsLeft ? `Only ${avail.seatsLeft} seat(s) left on this stretch` : 'This stretch is full. You can join the waitlist.', 409);
       status = 'WAITLIST';
     }
@@ -1052,6 +1150,7 @@ async function book(user, tripId, body = {}) {
     }
 
     const seatFare = B.fareFromStart - A.fareFromStart;
+    const standingFactor = Number(s.standingFareFactor) || 0.7;
     let fare;
     if (kind === 'PARCEL') {
       fare = parcelFare(roadKm(A, B, s), parcel.weightKg, s);
@@ -1059,6 +1158,8 @@ async function book(user, tripId, body = {}) {
       // Pay for the full vehicle on this stretch; inventory only holds the party size
       const billableSeats = Math.max(seats, avail.seatsLeft, trip.seatsTotal || seats);
       fare = seatFare * billableSeats;
+    } else if (accommodation === 'STANDING') {
+      fare = Math.round(seatFare * seats * standingFactor);
     } else {
       fare = seatFare * seats;
     }
@@ -1078,6 +1179,7 @@ async function book(user, tripId, body = {}) {
         kind,
         source: 'APP',
         bookingMode,
+        accommodation,
         fromSeq,
         toSeq,
         seats,
@@ -1103,22 +1205,32 @@ async function book(user, tripId, body = {}) {
         notes:
           bookingMode === 'WHOLE_VEHICLE'
             ? `Route trip ${trip.tripNumber} · whole vehicle · ${A.name} → ${B.name}`
-            : `Route trip ${trip.tripNumber} · ${A.name} → ${B.name}`,
+            : accommodation === 'STANDING'
+              ? `Route trip ${trip.tripNumber} · without seat · ${A.name} → ${B.name}`
+              : `Route trip ${trip.tripNumber} · ${A.name} → ${B.name}`,
       });
     }
-    return { booking, trip, A, B, bookingMode, seats };
+    return { booking, trip, A, B, bookingMode, seats, accommodation };
   });
 
-  const { booking, trip, A, B, bookingMode: mode, seats: partySeats } = result;
+  const { booking, trip, A, B, bookingMode: mode, seats: partySeats, accommodation: acc } = result;
   if (booking.status === 'CONFIRMED') {
     notifyPartner(
       trip,
-      kind === 'PARCEL' ? 'New parcel booking' : mode === 'WHOLE_VEHICLE' ? 'Whole-vehicle booking' : 'New seat booking',
+      kind === 'PARCEL'
+        ? 'New parcel booking'
+        : mode === 'WHOLE_VEHICLE'
+          ? 'Whole-vehicle booking'
+          : acc === 'STANDING'
+            ? 'Standing booking'
+            : 'New seat booking',
       kind === 'PARCEL'
         ? `${booking.parcelWeightKg} kg parcel ${A.name} → ${B.name}`
         : mode === 'WHOLE_VEHICLE'
           ? `Whole vehicle (${partySeats} travelling) ${A.name} → ${B.name} · empty seats still fillable`
-          : `${partySeats} seat(s) ${A.name} → ${B.name}`,
+          : acc === 'STANDING'
+            ? `${partySeats} without seat ${A.name} → ${B.name}`
+            : `${partySeats} seat(s) ${A.name} → ${B.name}`,
       { bookingId: booking.id }
     );
   }
@@ -1433,17 +1545,32 @@ async function deliverParcel(user, id, bookingId, { receiverCode }) {
   return manifest(user, id);
 }
 
-/** Seats the partner filled at the roadside — keeps the app from overbooking */
-async function addOffline(user, id, { fromSeq, toSeq, seats }) {
-  const a = Math.round(Number(fromSeq));
-  const b = Math.round(Number(toSeq));
-  const n = Math.round(Number(seats) || 1);
+/** Seats / standing spots the partner filled at the roadside — keeps the app from overbooking */
+async function addOffline(user, id, body = {}) {
+  const a = Math.round(Number(body.fromSeq));
+  const b = Math.round(Number(body.toSeq));
+  const n = Math.round(Number(body.seats) || 1);
+  if (n < 1 || n > MAX_SEATS_PER_BOOKING) throw bad(`Add between 1 and ${MAX_SEATS_PER_BOOKING}`);
   await prisma.$transaction(async (tx) => {
     const trip = await lockTrip(tx, id);
     if (trip.driver.userId !== user.id) throw bad('Trip not found', 404);
     if (!['SCHEDULED', 'RUNNING'].includes(trip.status)) throw bad('This trip has ended', 409);
     if (!trip.stops[a] || !trip.stops[b] || b <= a) throw bad('Choose the stretch');
-    if (availability(trip, a, b).seatsLeft < n) throw bad('Not enough free seats on that stretch', 409);
+    const accommodation = resolveAccommodation(
+      trip,
+      body.accommodation || (body.withoutSeat ? 'STANDING' : 'SEAT')
+    );
+    const avail = availability(trip, a, b);
+    if (accommodation === 'STANDING') {
+      if (avail.standingLeft < n) throw bad('Not enough standing space on that stretch', 409);
+    } else if (avail.seatsLeft < n) {
+      throw bad('Not enough free seats on that stretch', 409);
+    }
+    const s = await settingsService.get('routeTrips');
+    const seatFare = trip.stops[b].fareFromStart - trip.stops[a].fareFromStart;
+    const fare = accommodation === 'STANDING'
+      ? Math.round(seatFare * n * (Number(s.standingFareFactor) || 0.7))
+      : seatFare * n;
     let code = randomCode(6);
     while (await tx.routeBooking.findUnique({ where: { code } })) code = randomCode(6);
     await tx.routeBooking.create({
@@ -1452,10 +1579,11 @@ async function addOffline(user, id, { fromSeq, toSeq, seats }) {
         tripId: id,
         kind: 'SEAT',
         source: 'OFFLINE',
+        accommodation,
         fromSeq: a,
         toSeq: b,
         seats: n,
-        fare: (trip.stops[b].fareFromStart - trip.stops[a].fareFromStart) * n,
+        fare,
         status: trip.stops[a].arrivedAt ? 'BOARDED' : 'CONFIRMED',
         boardedAt: trip.stops[a].arrivedAt ? new Date() : null,
         paymentMethod: 'CASH',
@@ -1464,6 +1592,115 @@ async function addOffline(user, id, { fromSeq, toSeq, seats }) {
     });
   });
   return manifest(user, id);
+}
+
+/**
+ * Bus “board soon” — live / imminent buses with boarding-stop ETA ≤ nearNowMaxMin.
+ * Uses GPS when fresh; otherwise scheduled time + delay. Not Ola-style hail.
+ */
+async function searchNearNow(user, q = {}) {
+  const s = await settingsService.get('routeTrips');
+  const lat = Number(q.lat ?? q.fromLat);
+  const lng = Number(q.lng ?? q.fromLng);
+  if (![lat, lng].every(Number.isFinite)) throw bad('Your location is required');
+  const toLat = Number(q.toLat);
+  const toLng = Number(q.toLng);
+  const hasDrop = Number.isFinite(toLat) && Number.isFinite(toLng);
+  const seats = Math.max(1, Math.min(MAX_SEATS_PER_BOOKING, Math.round(Number(q.seats) || 1)));
+  const accommodationWanted = String(q.accommodation || 'SEAT').toUpperCase() === 'STANDING' ? 'STANDING' : 'SEAT';
+  const radius = Number(s.boardRadiusKm) || 8;
+  const maxEta = Math.max(5, Number(s.nearNowMaxMin) || 30);
+  const standingFactor = Number(s.standingFareFactor) || 0.7;
+
+  const trips = await prisma.routeTrip.findMany({
+    where: { status: { in: ['SCHEDULED', 'RUNNING'] } },
+    include: {
+      stops: { orderBy: { seq: 'asc' } },
+      bookings: { where: { status: { in: ['CONFIRMED', 'BOARDED', 'WAITLIST'] } } },
+      driver: { include: { user: { select: { name: true } } } },
+      vehicle: { include: { category: true } },
+    },
+    take: 200,
+  });
+
+  const ratings = await partnerRatings(trips.map((t) => t.driverId));
+  const passengerGender = user.customer?.gender || 'UNSPECIFIED';
+  const results = [];
+
+  for (const t of trips) {
+    if (!isBusTrip(t)) continue;
+    if (user.driver && t.driverId === user.driver.id) continue;
+    if (t.womenOnly && passengerGender !== 'FEMALE') continue;
+
+    let bestBoard = null;
+    for (const stop of t.stops) {
+      if (stop.departedAt) continue;
+      if (stop.seq >= t.stops.length - 1) continue;
+      const walk = haversineKm(lat, lng, stop.lat, stop.lng);
+      if (walk > radius) continue;
+      const etaMin = etaMinutesToStop(t, stop);
+      if (etaMin < 0 || etaMin > maxEta) continue;
+      if (!bestBoard || etaMin < bestBoard.etaMin || (etaMin === bestBoard.etaMin && walk < bestBoard.walk)) {
+        bestBoard = { stop, walk, etaMin };
+      }
+    }
+    if (!bestBoard) continue;
+
+    let drop = null;
+    if (hasDrop) {
+      for (const b of t.stops) {
+        if (b.seq <= bestBoard.stop.seq) continue;
+        const walkB = haversineKm(toLat, toLng, b.lat, b.lng);
+        if (walkB > radius) continue;
+        if (!drop || walkB < drop.walk) drop = { stop: b, walk: walkB };
+      }
+      if (!drop) continue;
+    } else {
+      drop = { stop: t.stops[t.stops.length - 1], walk: null };
+    }
+
+    const avail = availability(t, bestBoard.stop.seq, drop.stop.seq);
+    const canSeat = avail.seatsLeft >= seats;
+    const canStanding = avail.standingLeft >= seats && avail.standingTotal > 0;
+    if (accommodationWanted === 'STANDING' && !canStanding) continue;
+    if (accommodationWanted === 'SEAT' && !canSeat && !canStanding) continue;
+
+    const stretchFare = drop.stop.fareFromStart - bestBoard.stop.fareFromStart;
+    results.push({
+      tripId: t.id,
+      tripNumber: t.tripNumber,
+      status: t.status,
+      delayMin: t.delayMin,
+      nearNow: true,
+      etaMin: bestBoard.etaMin,
+      womenOnly: t.womenOnly,
+      from: publicStop(bestBoard.stop, t.delayMin),
+      to: publicStop(drop.stop, t.delayMin),
+      walkToStopKm: Number(bestBoard.walk.toFixed(1)),
+      walkFromStopKm: drop.walk != null ? Number(drop.walk.toFixed(1)) : null,
+      durationMin: drop.stop.offsetMin - bestBoard.stop.offsetMin,
+      farePerSeat: stretchFare,
+      fareStandingPerSpot: Math.round(stretchFare * standingFactor),
+      seatsTotal: t.seatsTotal,
+      standingTotal: t.standingTotal || 0,
+      isBus: true,
+      ...avail,
+      canSeat,
+      canStanding,
+      route: { from: t.stops[0].name, to: t.stops[t.stops.length - 1].name, stops: t.stops.length },
+      partner: { name: t.driver.user?.name || 'Partner', ...ratings[t.driverId] },
+      vehicle: {
+        model: [t.vehicle.make, t.vehicle.model].filter(Boolean).join(' ') || t.vehicle.category?.name,
+        color: t.vehicle.color,
+        category: t.vehicle.category?.name,
+        categorySlug: t.vehicle.category?.slug,
+      },
+    });
+  }
+
+  return results
+    .sort((x, y) => x.etaMin - y.etaMin || new Date(x.from.eta) - new Date(y.from.eta))
+    .slice(0, 40);
 }
 
 async function removeOffline(user, id, bookingId) {
@@ -1719,6 +1956,7 @@ module.exports = {
   availability,
   refundFor,
   listPoints,
+  partnerRatings,
   quote,
   publish,
   materializeSchedule,
@@ -1727,6 +1965,7 @@ module.exports = {
   partnerTrips,
   manifest,
   search,
+  searchNearNow,
   tripForPassenger,
   book,
   cancelPreview,

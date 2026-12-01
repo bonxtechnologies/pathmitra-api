@@ -78,16 +78,58 @@ async function walletTx(tx, userId, delta, { type, reference, notes, driverId = 
   return txn;
 }
 
+function isStandingBooking(b) {
+  return b && b.kind !== 'PARCEL' && String(b.accommodation || 'SEAT').toUpperCase() === 'STANDING';
+}
+
 function availability(trip, fromSeq, toSeq) {
+  // Prefer shared route-trip inventory (seats + standing per leg)
+  if (typeof routeTripService.availability === 'function') {
+    return routeTripService.availability(trip, fromSeq, toSeq);
+  }
   const legs = Math.max(0, trip.stops.length - 1);
   const seats = Array(legs).fill(0);
+  const standing = Array(legs).fill(0);
   for (const b of trip.bookings || []) {
     if (!SEAT_USING.includes(b.status) || b.kind === 'PARCEL') continue;
-    for (let i = b.fromSeq; i < b.toSeq && i < legs; i += 1) seats[i] += b.seats;
+    for (let i = b.fromSeq; i < b.toSeq && i < legs; i += 1) {
+      if (isStandingBooking(b)) standing[i] += Math.max(1, Number(b.seats) || 1);
+      else seats[i] += b.seats;
+    }
   }
   let maxSeats = 0;
-  for (let i = fromSeq; i < toSeq; i += 1) maxSeats = Math.max(maxSeats, seats[i] || 0);
-  return { seatsLeft: Math.max(0, trip.seatsTotal - maxSeats) };
+  let maxStanding = 0;
+  for (let i = fromSeq; i < toSeq; i += 1) {
+    maxSeats = Math.max(maxSeats, seats[i] || 0);
+    maxStanding = Math.max(maxStanding, standing[i] || 0);
+  }
+  const standingTotal = Math.max(0, Number(trip.standingTotal) || 0);
+  return {
+    seatsLeft: Math.max(0, trip.seatsTotal - maxSeats),
+    standingLeft: Math.max(0, standingTotal - maxStanding),
+    standingTotal,
+  };
+}
+
+function resolveRequestAccommodation(trip, raw) {
+  const acc = String(raw || 'SEAT').toUpperCase() === 'STANDING' ? 'STANDING' : 'SEAT';
+  const slug = String(trip?.vehicle?.category?.slug || '').toLowerCase();
+  if (acc === 'STANDING') {
+    if (slug !== 'bus') throw bad('Travel without a seat is only available on bus trips', 400);
+    if (!(Number(trip.standingTotal) > 0)) throw bad('This bus is not offering space without a seat', 409);
+  }
+  return acc;
+}
+
+function rejectCopy(accommodation, rejectCode, reason) {
+  if (reason && String(reason).trim()) return String(reason).trim().slice(0, 200);
+  if (rejectCode === 'STANDING_UNAVAILABLE' || accommodation === 'STANDING') {
+    return 'Space not available without a seat';
+  }
+  if (rejectCode === 'SEAT_UNAVAILABLE' || accommodation === 'SEAT') {
+    return 'Seat not available';
+  }
+  return 'Request declined';
 }
 
 function bestStretch(trip, from, to, radiusKm) {
@@ -106,11 +148,34 @@ function bestStretch(trip, from, to, radiusKm) {
   return best;
 }
 
-function publicTripCard(t, stretch, s, { reveal = false } = {}) {
+function coachLabel(vehicle) {
+  const bits = [];
+  if (vehicle?.isAc === true) bits.push('AC');
+  else if (vehicle?.isAc === false) bits.push('Non-AC');
+  const seat = String(vehicle?.seatingType || '').toUpperCase();
+  if (seat === 'SEATER') bits.push('Seater');
+  else if (seat === 'SLEEPER') bits.push('Sleeper');
+  else if (seat === 'SEMI_SLEEPER') bits.push('Semi-Sleeper');
+  return bits.join(' ');
+}
+
+function publicTripCard(t, stretch, s, { reveal = false, rating = null, routeTrips = 0 } = {}) {
   const slug = t.vehicle?.category?.slug || '';
   const flexible = isFlexibleCategory(slug, s);
   const publishedFare = (stretch.b.fareFromStart - stretch.a.fareFromStart);
   const sys = systemStretchFare(stretch.a, stretch.b, 1, s);
+  const avail = availability(t, stretch.a.seq, stretch.b.seq);
+  const standingFactor = Number(s.standingFareFactor) || 0.7;
+  const durationMin = Math.max(
+    1,
+    Math.round((new Date(stretch.b.scheduledAt) - new Date(stretch.a.scheduledAt)) / 60000)
+  );
+  const isDirect = stretch.b.seq - stretch.a.seq === 1;
+  const operatorName = t.vehicle?.operatorName || null;
+  const driverName = t.driver?.user?.name || null;
+  // Schedule marketplace: show operator / owner name; phone & plate stay private until accept
+  const listName = operatorName || driverName || 'Partner';
+  const modelBits = [t.vehicle?.make, t.vehicle?.model].filter(Boolean).join(' ');
   return {
     tripId: t.id,
     tripNumber: t.tripNumber,
@@ -118,9 +183,15 @@ function publicTripCard(t, stretch, s, { reveal = false } = {}) {
     departAt: t.departAt,
     delayMin: t.delayMin,
     seatsTotal: t.seatsTotal,
-    seatsLeft: availability(t, stretch.a.seq, stretch.b.seq).seatsLeft,
+    standingTotal: t.standingTotal || 0,
+    seatsLeft: avail.seatsLeft,
+    standingLeft: avail.standingLeft ?? 0,
+    fareStandingPerSpot: Math.round(publishedFare * standingFactor),
+    isBus: String(slug).toLowerCase() === 'bus',
     womenOnly: t.womenOnly,
     flexiblePins: flexible,
+    durationMin,
+    isDirect,
     from: { seq: stretch.a.seq, name: stretch.a.name, city: stretch.a.city, lat: stretch.a.lat, lng: stretch.a.lng, eta: stretch.a.scheduledAt },
     to: { seq: stretch.b.seq, name: stretch.b.name, city: stretch.b.city, lat: stretch.b.lat, lng: stretch.b.lng, eta: stretch.b.scheduledAt },
     walkToStopKm: Number(stretch.walkA.toFixed(1)),
@@ -140,14 +211,19 @@ function publicTripCard(t, stretch, s, { reveal = false } = {}) {
     vehicle: {
       category: t.vehicle?.category?.name || null,
       categorySlug: slug,
-      model: reveal ? [t.vehicle?.make, t.vehicle?.model].filter(Boolean).join(' ') : (t.vehicle?.category?.name || 'Vehicle'),
+      model: reveal ? modelBits || (t.vehicle?.category?.name || 'Vehicle') : modelBits || (t.vehicle?.category?.name || 'Vehicle'),
       color: reveal ? t.vehicle?.color : null,
       plateNumber: reveal ? t.vehicle?.plateNumber : null,
+      isAc: t.vehicle?.isAc == null ? null : Boolean(t.vehicle.isAc),
+      seatingType: t.vehicle?.seatingType || null,
+      coachLabel: coachLabel(t.vehicle) || null,
+      operatorName,
     },
     partner: {
-      name: reveal ? (t.driver?.user?.name || 'Partner') : 'Partner',
+      name: reveal ? driverName || listName : listName,
       phone: reveal ? (t.driver?.user?.phone || null) : null,
-      rating: null,
+      rating: rating != null ? Number(rating) : null,
+      routeTrips: routeTrips || 0,
     },
     map: {
       path: t.stops.map((x) => ({ lat: x.lat, lng: x.lng })),
@@ -212,6 +288,7 @@ async function matchTrips(user, q = {}) {
     throw bad('Pickup and drop locations are required');
   }
   const seats = Math.max(1, Math.min(6, Math.round(Number(q.seats) || 1)));
+  const accommodation = String(q.accommodation || 'SEAT').toUpperCase() === 'STANDING' ? 'STANDING' : 'SEAT';
   const categorySlug = q.categorySlug ? String(q.categorySlug).toLowerCase() : null;
   const excludeBus =
     q.excludeBus === true || q.excludeBus === 'true' || q.excludeBus === '1' || q.excludeBus === 1;
@@ -235,7 +312,7 @@ async function matchTrips(user, q = {}) {
 
   const trips = user.driver ? dayTrips.filter((t) => t.driverId !== user.driver.id) : dayTrips;
   const now = Date.now();
-  const results = [];
+  const staged = [];
   for (const t of trips) {
     const slug = String(t.vehicle?.category?.slug || '').toLowerCase();
     const catName = String(t.vehicle?.category?.name || '').toLowerCase();
@@ -248,9 +325,22 @@ async function matchTrips(user, q = {}) {
     if (new Date(stretch.a.scheduledAt).getTime() < now + 5 * 60000) continue;
     if (new Date(stretch.a.scheduledAt) < start || new Date(stretch.a.scheduledAt) >= end) continue;
     const avail = availability(t, stretch.a.seq, stretch.b.seq);
-    if (avail.seatsLeft < seats) continue;
-    results.push(publicTripCard(t, stretch, s, { reveal: false }));
+    if (accommodation === 'STANDING') {
+      if ((avail.standingLeft || 0) < seats) continue;
+    } else if (avail.seatsLeft < seats) {
+      continue;
+    }
+    staged.push({ t, stretch });
   }
+  const ratings = await routeTripService.partnerRatings(staged.map((x) => x.t.driverId));
+  const results = staged.map(({ t, stretch }) => {
+    const r = ratings[t.driverId] || {};
+    return publicTripCard(t, stretch, s, {
+      reveal: false,
+      rating: r.rating,
+      routeTrips: r.routeTrips,
+    });
+  });
   return {
     matches: results.sort((a, b) => new Date(a.from.eta) - new Date(b.from.eta)).slice(0, 50),
     settings: routeTripService.publicSettings(s),
@@ -375,18 +465,33 @@ async function createRequest(user, body = {}) {
   const A = trip.stops[fromSeq];
   const B = trip.stops[toSeq];
   if (!A || !B || toSeq <= fromSeq) throw bad('Choose where you board and get off');
-  if (availability(trip, fromSeq, toSeq).seatsLeft < seats) throw bad('Not enough seats left on this stretch', 409);
+  const accommodation = resolveRequestAccommodation(
+    trip,
+    body.accommodation || (body.withoutSeat ? 'STANDING' : 'SEAT')
+  );
+  const avail = availability(trip, fromSeq, toSeq);
+  if (accommodation === 'STANDING') {
+    if ((avail.standingLeft || 0) < seats) throw bad('Not enough standing space on this stretch', 409);
+  } else if (avail.seatsLeft < seats) {
+    throw bad('Not enough seats left on this stretch', 409);
+  }
 
   const pending = await prisma.corridorRequest.findFirst({
     where: { customerId: user.customer.id, tripId: trip.id, status: 'PENDING' },
   });
   if (pending) throw bad('You already have a pending request on this trip', 409);
 
-  const sys = systemStretchFare(A, B, seats, s);
-  const ask = body.askFare != null ? Math.round(Number(body.askFare)) : (B.fareFromStart - A.fareFromStart) * seats;
+  const seatedSys = systemStretchFare(A, B, seats, s);
+  const standingFactor = Number(s.standingFareFactor) || 0.7;
+  const sysFare = accommodation === 'STANDING'
+    ? Math.round(seatedSys.fare * standingFactor)
+    : seatedSys.fare;
+  const published = (B.fareFromStart - A.fareFromStart) * seats;
+  const defaultAsk = accommodation === 'STANDING' ? Math.round(published * standingFactor) : published;
+  const ask = body.askFare != null ? Math.round(Number(body.askFare)) : defaultAsk;
   if (!(ask > 0)) throw bad('Enter a valid fare');
-  const cap = maxAsk(sys.fare, s);
-  if (ask > cap) throw bad(`Fare cannot exceed ₹${cap} (system ₹${sys.fare} + ${Math.round((Number(s.maxAskMarkupPct) || 0.1) * 100)}%)`);
+  const cap = maxAsk(sysFare, s);
+  if (ask > cap) throw bad(`Fare cannot exceed ₹${cap} (system ₹${sysFare} + ${Math.round((Number(s.maxAskMarkupPct) || 0.1) * 100)}%)`);
 
   const pins = assertPinRules(trip, body, { a: A, b: B }, s);
   const ttl = Math.max(5, Number(s.requestTtlMin) || 30);
@@ -408,7 +513,8 @@ async function createRequest(user, body = {}) {
       fromSeq,
       toSeq,
       seats,
-      systemFare: sys.fare,
+      accommodation,
+      systemFare: sysFare,
       askFare: ask,
       paymentMethod,
       ...pins,
@@ -421,8 +527,10 @@ async function createRequest(user, body = {}) {
   notificationService
     .notifyUser(
       trip.driver.userId,
-      'Seat request',
-      `${seats} seat(s) ${A.name} → ${B.name} · ₹${ask}`,
+      accommodation === 'STANDING' ? 'Standing request' : 'Seat request',
+      accommodation === 'STANDING'
+        ? `${seats} without seat ${A.name} → ${B.name} · ₹${ask}`
+        : `${seats} seat(s) ${A.name} → ${B.name} · ₹${ask}`,
       { type: 'CORRIDOR_REQUEST', requestId: req.id, tripId: trip.id },
       { channelId: 'rides' }
     )
@@ -474,6 +582,8 @@ async function requestView(id, user, { reveal } = {}) {
     initiatedBy,
     awaiting,
     seats: r.seats,
+    accommodation: r.accommodation || 'SEAT',
+    rejectCode: r.rejectCode || null,
     systemFare: r.systemFare,
     askFare: r.askFare,
     paymentMethod: r.paymentMethod,
@@ -519,6 +629,8 @@ async function myRequests(user, { role } = {}) {
       initiatedBy,
       awaiting: r.status === 'PENDING' ? (initiatedBy === 'PARTNER' ? 'PASSENGER' : 'PARTNER') : null,
       seats: r.seats,
+      accommodation: r.accommodation || 'SEAT',
+      rejectCode: r.rejectCode || null,
       askFare: r.askFare,
       systemFare: r.systemFare,
       paymentMethod: r.paymentMethod,
@@ -542,11 +654,24 @@ async function finalizeAccept(r, user) {
     await tx.$queryRaw`SELECT id FROM "RouteTrip" WHERE id = ${r.tripId} FOR UPDATE`;
     const trip = await tx.routeTrip.findUnique({
       where: { id: r.tripId },
-      include: { stops: { orderBy: { seq: 'asc' } }, bookings: true, driver: true },
+      include: {
+        stops: { orderBy: { seq: 'asc' } },
+        bookings: true,
+        driver: true,
+        vehicle: { include: { category: true } },
+      },
     });
     if (!trip || !['SCHEDULED', 'RUNNING'].includes(trip.status)) throw bad('This trip is no longer taking bookings', 409);
+    const accommodation = String(r.accommodation || 'SEAT').toUpperCase() === 'STANDING' ? 'STANDING' : 'SEAT';
+    if (accommodation === 'STANDING' && String(trip.vehicle?.category?.slug || '').toLowerCase() !== 'bus') {
+      throw bad('Travel without a seat is only available on bus trips', 400);
+    }
     const avail = availability(trip, r.fromSeq, r.toSeq);
-    if (avail.seatsLeft < r.seats) throw bad('Not enough seats left', 409);
+    if (accommodation === 'STANDING') {
+      if ((avail.standingLeft || 0) < r.seats) throw bad('Not enough standing space left', 409);
+    } else if (avail.seatsLeft < r.seats) {
+      throw bad('Not enough seats left', 409);
+    }
     const dup = trip.bookings.find((b) => b.customerId === r.customerId && b.kind === 'SEAT' && OPEN_BOOKING.includes(b.status));
     if (dup) throw bad(`Passenger already has booking ${dup.code} on this trip`, 409);
 
@@ -563,6 +688,7 @@ async function finalizeAccept(r, user) {
         customerId: r.customerId,
         kind: 'SEAT',
         source: 'CORRIDOR',
+        accommodation,
         fromSeq: r.fromSeq,
         toSeq: r.toSeq,
         seats: r.seats,
@@ -579,7 +705,9 @@ async function finalizeAccept(r, user) {
       await walletTx(tx, r.customer.userId, -r.askFare, {
         type: 'RIDE_DEBIT',
         reference: `RB:${booking.id}`,
-        notes: `Corridor ${trip.tripNumber} · ${A.name} → ${B.name}`,
+        notes: accommodation === 'STANDING'
+          ? `Corridor ${trip.tripNumber} · without seat · ${A.name} → ${B.name}`
+          : `Corridor ${trip.tripNumber} · ${A.name} → ${B.name}`,
       });
     }
 
@@ -623,7 +751,7 @@ async function finalizeAccept(r, user) {
   return requestView(result.updated.id, user, { reveal: true });
 }
 
-async function respond(user, id, { accept, reason } = {}) {
+async function respond(user, id, { accept, reason, rejectCode } = {}) {
   if (!user.driver) throw bad('Partner profile required', 403);
   const r = await loadRequest(id);
   if (!r || r.driverId !== user.driver.id) throw bad('Request not found', 404);
@@ -635,14 +763,25 @@ async function respond(user, id, { accept, reason } = {}) {
   }
 
   if (!accept) {
+    const acc = String(r.accommodation || 'SEAT').toUpperCase() === 'STANDING' ? 'STANDING' : 'SEAT';
+    const code = ['SEAT_UNAVAILABLE', 'STANDING_UNAVAILABLE', 'OTHER'].includes(String(rejectCode || '').toUpperCase())
+      ? String(rejectCode).toUpperCase()
+      : (acc === 'STANDING' ? 'STANDING_UNAVAILABLE' : 'SEAT_UNAVAILABLE');
+    const msg = rejectCopy(acc, code, reason);
     const updated = await prisma.corridorRequest.update({
       where: { id },
-      data: { status: 'REJECTED', respondedAt: new Date(), message: reason ? String(reason).slice(0, 200) : r.message },
+      data: {
+        status: 'REJECTED',
+        respondedAt: new Date(),
+        rejectCode: code,
+        message: msg,
+      },
     });
     notificationService
-      .notifyUser(r.customer.userId, 'Request declined', `Your request on ${r.trip.tripNumber} was declined.`, {
+      .notifyUser(r.customer.userId, 'Request declined', msg, {
         type: 'CORRIDOR_REQUEST',
         requestId: id,
+        rejectCode: code,
       })
       .catch(() => {});
     return requestView(updated.id, user, { reveal: false });

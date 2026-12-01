@@ -377,6 +377,12 @@ model Vehicle {
   isActive     Boolean         @default(true)
   /// Commercial (yellow plate) permit verified by admin
   isCommercial Boolean         @default(false)
+  /// null = not applicable (bike / auto). true/false for bus & car listings.
+  isAc         Boolean?
+  /// SEATER | SLEEPER | SEMI_SLEEPER — mainly buses; null for others
+  seatingType  String?
+  /// Agency / fleet brand shown on schedule results (e.g. Muskan Travels)
+  operatorName String?
   createdAt    DateTime        @default(now())
   updatedAt    DateTime        @updatedAt
   driver       Driver          @relation(fields: [driverId], references: [id])
@@ -818,6 +824,8 @@ model RouteSchedule {
   /// 0 = Sunday … 6 = Saturday
   days           Int[]
   seatsTotal     Int
+  /// Bus only — standing / without-seat capacity (0 = standing not offered)
+  standingTotal  Int       @default(0)
   /// [{ pointId, name, city, lat, lng, offsetMin, fareFromStart }]
   stops          Json
   acceptParcels  Boolean   @default(true)
@@ -843,6 +851,8 @@ model RouteTrip {
   scheduleId       String?
   status           RouteTripStatus @default(SCHEDULED)
   seatsTotal       Int
+  /// Bus only — standing / without-seat capacity (0 = standing not offered)
+  standingTotal    Int             @default(0)
   departAt         DateTime
   fromCity         String?
   toCity           String?
@@ -926,6 +936,8 @@ model RouteBooking {
   source         String             @default("APP")
   /// SHARED = pay per seat | WHOLE_VEHICLE = pay for all seats on stretch; party size in `seats`, empties stay fillable by partner
   bookingMode    String             @default("SHARED")
+  /// SEAT (default) | STANDING (bus only — travel without reserved seat)
+  accommodation  String             @default("SEAT")
   fromSeq        Int
   toSeq          Int
   seats          Int                @default(1)
@@ -958,6 +970,7 @@ model RouteBooking {
   customer       Customer?          @relation(fields: [customerId], references: [id])
 
   @@index([tripId, status])
+  @@index([tripId, accommodation, status])
   @@index([customerId, createdAt])
 }
 
@@ -1020,6 +1033,8 @@ model CorridorRequest {
   fromSeq       Int
   toSeq         Int
   seats         Int                   @default(1)
+  /// SEAT | STANDING (bus asks / near-now)
+  accommodation String                @default("SEAT")
   /// System stretch fare × seats (before markup)
   systemFare    Float
   /// Agreed fare (≤ system × (1 + maxAskMarkupPct))
@@ -1032,6 +1047,8 @@ model CorridorRequest {
   dropLng       Float?
   dropLabel     String?
   message       String?
+  /// SEAT_UNAVAILABLE | STANDING_UNAVAILABLE | OTHER — set when partner declines
+  rejectCode    String?
   /// Who started the ask: PASSENGER (default) or PARTNER (invite from demand)
   initiatedBy   String                @default("PASSENGER")
   status        CorridorRequestStatus @default(PENDING)
