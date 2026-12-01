@@ -76,7 +76,8 @@ async function verifyOtp(phone, code, requestedRole = 'CUSTOMER', device = {}, i
     try {
       const referralService = require('./referralService');
       await referralService.ensureReferralCode(user.id);
-      if (isNew && extras.referralCode) {
+      // Claim for new signups and returning users who never linked a referrer yet
+      if (extras.referralCode) {
         await referralService.claimOnSignup(user.id, extras.referralCode);
       }
     } catch {

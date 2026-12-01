@@ -49,11 +49,11 @@ function publicFriend(row) {
 
 async function dashboard(userId) {
   const code = await ensureReferralCode(userId);
-  const [friends, completedAgg, pendingCount] = await Promise.all([
+  const [recent, completedAgg, pendingCount, friendsAdded] = await Promise.all([
     prisma.referral.findMany({
       where: { referrerId: userId },
       orderBy: { createdAt: 'desc' },
-      take: 20,
+      take: 5,
       include: { referee: { select: { id: true, name: true, phone: true } } },
     }),
     prisma.referral.aggregate({
@@ -62,11 +62,12 @@ async function dashboard(userId) {
       _count: true,
     }),
     prisma.referral.count({ where: { referrerId: userId, status: 'PENDING' } }),
+    // Full count — do not use recentFriends.length (was capped at take:20)
+    prisma.referral.count({ where: { referrerId: userId } }),
   ]);
 
   const totalEarned = Number(completedAgg._sum.rewardAmount || 0);
   const completedCount = completedAgg._count || 0;
-  const friendsAdded = friends.length;
   const pendingAmount = Number((pendingCount * REWARD).toFixed(2));
 
   return {
@@ -81,7 +82,7 @@ async function dashboard(userId) {
       completedCount,
       pendingCount,
     },
-    recentFriends: friends.slice(0, 5).map(publicFriend),
+    recentFriends: recent.map(publicFriend),
   };
 }
 
