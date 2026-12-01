@@ -32,6 +32,21 @@ async function invalidateCategories() {
   return redis.del('cfg:categories');
 }
 
+const COUPONS_KEY = 'coupons:active:v1';
+const COUPONS_TTL = 60; // passenger offer browse — short so usedCount stays fresh enough
+
+async function getActiveCoupons() {
+  return redis.getJson(COUPONS_KEY);
+}
+
+async function setActiveCoupons(list) {
+  return redis.setJson(COUPONS_KEY, list, COUPONS_TTL);
+}
+
+async function invalidateActiveCoupons() {
+  return redis.del(COUPONS_KEY);
+}
+
 /** Revoke JWT until natural expiry (hash of token). */
 async function blockToken(token, ttlSec = 7 * 24 * 60 * 60) {
   const hash = crypto.createHash('sha256').update(token).digest('hex').slice(0, 32);
@@ -58,6 +73,9 @@ module.exports = {
   getCategories,
   setCategories,
   invalidateCategories,
+  getActiveCoupons,
+  setActiveCoupons,
+  invalidateActiveCoupons,
   blockToken,
   isTokenBlocked,
   getIdempotent,

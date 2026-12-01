@@ -189,6 +189,7 @@ async function createRide(customerId, payload) {
       data: { usedCount: { increment: 1 } },
     });
     if (claimed.count === 0) throw bad('Coupon usage limit reached');
+    require('./cacheService').invalidateActiveCoupons().catch(() => {});
   }
 
   const rideNumber = `PM${Date.now().toString(36).toUpperCase()}${Math.random()
@@ -416,6 +417,7 @@ async function releaseCoupon(ride) {
   await prisma.coupon
     .updateMany({ where: { code: ride.couponCode, usedCount: { gt: 0 } }, data: { usedCount: { decrement: 1 } } })
     .catch(() => {});
+  require('./cacheService').invalidateActiveCoupons().catch(() => {});
 }
 
 /**

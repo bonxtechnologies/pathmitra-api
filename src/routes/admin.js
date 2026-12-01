@@ -7,6 +7,7 @@ const withdrawalService = require('../services/withdrawalService');
 const notificationService = require('../services/notificationService');
 const auditService = require('../services/auditService');
 const approvalService = require('../services/approvalService');
+const cacheService = require('../services/cacheService');
 const authCache = require('../services/authCache');
 const paymentService = require('../services/paymentService');
 const rideMoneyService = require('../services/rideMoneyService');
@@ -687,6 +688,7 @@ router.post('/coupons', need('coupons.manage'), async (req, res, next) => {
         isActive: b.isActive !== false,
       },
     });
+    await cacheService.invalidateActiveCoupons();
     await auditService.record(req, { action: 'COUPON_CREATE', entity: 'Coupon', entityId: coupon.id, after: coupon });
     return success(res, coupon, 'Coupon created', 201);
   } catch (e) {
@@ -709,6 +711,7 @@ router.patch('/coupons/:id', need('coupons.manage'), async (req, res, next) => {
     const before = await prisma.coupon.findUnique({ where: { id: req.params.id } });
     if (!before) return fail(res, 'Coupon not found', 404);
     const coupon = await prisma.coupon.update({ where: { id: req.params.id }, data });
+    await cacheService.invalidateActiveCoupons();
     await auditService.record(req, {
       action: 'COUPON_UPDATE',
       entity: 'Coupon',

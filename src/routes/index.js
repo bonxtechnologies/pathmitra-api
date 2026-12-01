@@ -182,29 +182,34 @@ async function buildAppConfig() {
   };
 }
 
-/** Offers a passenger can use right now */
+/** Offers a passenger can use right now — Redis-cached (~60s) */
 router.get('/coupons', authenticate, async (req, res, next) => {
   try {
+    const cached = await cacheService.getActiveCoupons();
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return success(res, cached);
+    }
     const now = new Date();
     const coupons = await prisma.coupon.findMany({
       where: { isActive: true, validFrom: { lte: now }, validTo: { gte: now } },
       orderBy: { validTo: 'asc' },
       take: 50,
     });
-    return success(
-      res,
-      coupons
-        .filter((c) => c.usageLimit == null || c.usedCount < c.usageLimit)
-        .map((c) => ({
-          code: c.code,
-          description: c.description,
-          discountType: c.discountType,
-          discountValue: c.discountValue,
-          maxDiscount: c.maxDiscount,
-          minFare: c.minFare,
-          validTo: c.validTo,
-        }))
-    );
+    const payload = coupons
+      .filter((c) => c.usageLimit == null || c.usedCount < c.usageLimit)
+      .map((c) => ({
+        code: c.code,
+        description: c.description,
+        discountType: c.discountType,
+        discountValue: c.discountValue,
+        maxDiscount: c.maxDiscount,
+        minFare: c.minFare,
+        validTo: c.validTo,
+      }));
+    await cacheService.setActiveCoupons(payload);
+    res.setHeader('X-Cache', 'MISS');
+    return success(res, payload);
   } catch (e) {
     next(e);
   }
