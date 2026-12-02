@@ -1619,15 +1619,26 @@ async function searchNearNow(user, q = {}) {
   const maxEta = Math.max(5, Number(s.nearNowMaxMin) || 30);
   const standingFactor = Number(s.standingFareFactor) || 0.7;
 
+  // Prefer RUNNING first — large schedule inventory can otherwise push live trips past `take`
+  const { start: dayStart, end: dayEnd } = istDayRange();
   const trips = await prisma.routeTrip.findMany({
-    where: { status: { in: ['SCHEDULED', 'RUNNING'] } },
+    where: {
+      OR: [
+        { status: 'RUNNING' },
+        {
+          status: 'SCHEDULED',
+          departAt: { gte: new Date(dayStart.getTime() - 6 * 3600 * 1000), lt: dayEnd },
+        },
+      ],
+    },
     include: {
       stops: { orderBy: { seq: 'asc' } },
       bookings: { where: { status: { in: ['CONFIRMED', 'BOARDED', 'WAITLIST'] } } },
       driver: { include: { user: { select: { name: true } } } },
       vehicle: { include: { category: true } },
     },
-    take: 300,
+    orderBy: [{ status: 'asc' }, { departAt: 'asc' }], // RUNNING before SCHEDULED alphabetically? R before S — yes
+    take: 400,
   });
 
   const ratings = await partnerRatings(trips.map((t) => t.driverId));
