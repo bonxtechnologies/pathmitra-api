@@ -40,6 +40,11 @@ router.get('/search', passenger, wrap(async (req, res) => {
   success(res, await routeTripService.search(req.user, req.query));
 }));
 
+/** Live / board-soon shared trips (all vehicle types) with seats left */
+router.get('/near-now', passenger, wrap(async (req, res) => {
+  success(res, await routeTripService.searchNearNow(req.user, req.query));
+}));
+
 router.get('/bookings/mine', passenger, wrap(async (req, res) => {
   success(res, await routeTripService.myBookings(req.user));
 }));
@@ -149,7 +154,9 @@ router.post('/:id/parcels/:bookingId/deliver', partner, wrap(async (req, res) =>
 }));
 
 router.post('/:id/offline', partner, wrap(async (req, res) => {
-  success(res, await routeTripService.addOffline(req.user, req.params.id, req.body || {}), 'Offline seats added');
+  const out = await routeTripService.addOffline(req.user, req.params.id, req.body || {});
+  const standing = String(req.body?.accommodation || '').toUpperCase() === 'STANDING' || req.body?.withoutSeat;
+  success(res, out, standing ? 'Offline standing spots added' : 'Offline seats added');
 }));
 
 router.delete('/:id/offline/:bookingId', partner, wrap(async (req, res) => {

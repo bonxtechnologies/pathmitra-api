@@ -1595,8 +1595,9 @@ async function addOffline(user, id, body = {}) {
 }
 
 /**
- * Bus “board soon” — live / imminent buses with boarding-stop ETA ≤ nearNowMaxMin.
- * Uses GPS when fresh; otherwise scheduled time + delay. Not Ola-style hail.
+ * Live / imminent shared trips with seats left (all vehicle types).
+ * Board-soon ETA ≤ nearNowMaxMin. Uses GPS when fresh. Not Ola-style hail —
+ * join a published corridor trip that still has empty seats.
  */
 async function searchNearNow(user, q = {}) {
   const s = await settingsService.get('routeTrips');
@@ -1608,6 +1609,7 @@ async function searchNearNow(user, q = {}) {
   const hasDrop = Number.isFinite(toLat) && Number.isFinite(toLng);
   const seats = Math.max(1, Math.min(MAX_SEATS_PER_BOOKING, Math.round(Number(q.seats) || 1)));
   const accommodationWanted = String(q.accommodation || 'SEAT').toUpperCase() === 'STANDING' ? 'STANDING' : 'SEAT';
+  const categorySlug = String(q.categorySlug || q.category || '').trim().toLowerCase() || null;
   const radius = Number(s.boardRadiusKm) || 8;
   const maxEta = Math.max(5, Number(s.nearNowMaxMin) || 30);
   const standingFactor = Number(s.standingFareFactor) || 0.7;
@@ -1620,7 +1622,7 @@ async function searchNearNow(user, q = {}) {
       driver: { include: { user: { select: { name: true } } } },
       vehicle: { include: { category: true } },
     },
-    take: 200,
+    take: 300,
   });
 
   const ratings = await partnerRatings(trips.map((t) => t.driverId));
@@ -1628,9 +1630,12 @@ async function searchNearNow(user, q = {}) {
   const results = [];
 
   for (const t of trips) {
-    if (!isBusTrip(t)) continue;
+    const slug = String(t.vehicle?.category?.slug || '').toLowerCase();
+    if (categorySlug && slug !== categorySlug && !(categorySlug === 'car' && slug === 'taxi')) continue;
     if (user.driver && t.driverId === user.driver.id) continue;
     if (t.womenOnly && passengerGender !== 'FEMALE') continue;
+    const bus = isBusTrip(t);
+    if (accommodationWanted === 'STANDING' && !bus) continue;
 
     let bestBoard = null;
     for (const stop of t.stops) {
@@ -1639,7 +1644,9 @@ async function searchNearNow(user, q = {}) {
       const walk = haversineKm(lat, lng, stop.lat, stop.lng);
       if (walk > radius) continue;
       const etaMin = etaMinutesToStop(t, stop);
-      if (etaMin < 0 || etaMin > maxEta) continue;
+      // Live RUNNING trips: allow a slightly wider ETA window so mid-corridor GPS still lists
+      const etaCap = t.status === 'RUNNING' ? Math.max(maxEta, 90) : maxEta;
+      if (etaMin < 0 || etaMin > etaCap) continue;
       if (!bestBoard || etaMin < bestBoard.etaMin || (etaMin === bestBoard.etaMin && walk < bestBoard.walk)) {
         bestBoard = { stop, walk, etaMin };
       }
@@ -1661,45 +1668,96 @@ async function searchNearNow(user, q = {}) {
 
     const avail = availability(t, bestBoard.stop.seq, drop.stop.seq);
     const canSeat = avail.seatsLeft >= seats;
-    const canStanding = avail.standingLeft >= seats && avail.standingTotal > 0;
+    const canStanding = bus && avail.standingLeft >= seats && avail.standingTotal > 0;
     if (accommodationWanted === 'STANDING' && !canStanding) continue;
-    if (accommodationWanted === 'SEAT' && !canSeat && !canStanding) continue;
+    if (accommodationWanted === 'SEAT' && !canSeat && !(bus && canStanding)) continue;
+    // Shared inventory only — hide full vehicles
+    if (avail.seatsLeft < 1 && !(bus && avail.standingLeft >= 1)) continue;
 
     const stretchFare = drop.stop.fareFromStart - bestBoard.stop.fareFromStart;
+    const gpsFresh =
+      Number.isFinite(t.currentLat)
+      && Number.isFinite(t.currentLng)
+      && t.lastLocationAt
+      && Date.now() - new Date(t.lastLocationAt).getTime() < 15 * 60_000;
+    const live = t.status === 'RUNNING' || gpsFresh;
+    const operatorName = t.vehicle?.operatorName || null;
+    const modelBits = [t.vehicle.make, t.vehicle.model].filter(Boolean).join(' ');
+    const fromPub = publicStop(bestBoard.stop, t.delayMin);
+    const toPub = publicStop(drop.stop, t.delayMin);
+
     results.push({
       tripId: t.id,
       tripNumber: t.tripNumber,
       status: t.status,
       delayMin: t.delayMin,
       nearNow: true,
+      live,
       etaMin: bestBoard.etaMin,
       womenOnly: t.womenOnly,
-      from: publicStop(bestBoard.stop, t.delayMin),
-      to: publicStop(drop.stop, t.delayMin),
+      isDirect: drop.stop.seq - bestBoard.stop.seq === 1,
+      from: fromPub,
+      to: toPub,
       walkToStopKm: Number(bestBoard.walk.toFixed(1)),
       walkFromStopKm: drop.walk != null ? Number(drop.walk.toFixed(1)) : null,
-      durationMin: drop.stop.offsetMin - bestBoard.stop.offsetMin,
+      durationMin: Math.max(1, drop.stop.offsetMin - bestBoard.stop.offsetMin),
       farePerSeat: stretchFare,
+      fare: {
+        publishedPerSeat: stretchFare,
+        systemPerSeat: stretchFare,
+        maxAskPerSeat: stretchFare,
+      },
       fareStandingPerSpot: Math.round(stretchFare * standingFactor),
       seatsTotal: t.seatsTotal,
       standingTotal: t.standingTotal || 0,
-      isBus: true,
+      isBus: bus,
       ...avail,
       canSeat,
       canStanding,
-      route: { from: t.stops[0].name, to: t.stops[t.stops.length - 1].name, stops: t.stops.length },
-      partner: { name: t.driver.user?.name || 'Partner', ...ratings[t.driverId] },
+      route: {
+        from: t.stops[0].name,
+        to: t.stops[t.stops.length - 1].name,
+        stops: t.stops.map((x) => ({
+          seq: x.seq,
+          name: x.name,
+          city: x.city,
+          lat: x.lat,
+          lng: x.lng,
+          offsetMin: x.offsetMin,
+          scheduledAt: x.scheduledAt,
+          departedAt: x.departedAt,
+        })),
+      },
+      map: {
+        path: t.stops.map((x) => ({ lat: x.lat, lng: x.lng })),
+        pickupApprox: { lat: bestBoard.stop.lat, lng: bestBoard.stop.lng },
+        dropApprox: { lat: drop.stop.lat, lng: drop.stop.lng },
+      },
+      location: gpsFresh
+        ? { lat: t.currentLat, lng: t.currentLng, at: t.lastLocationAt }
+        : null,
+      partner: {
+        name: operatorName || t.driver.user?.name || 'Partner',
+        rating: ratings[t.driverId]?.rating ?? null,
+        routeTrips: ratings[t.driverId]?.routeTrips ?? 0,
+      },
       vehicle: {
-        model: [t.vehicle.make, t.vehicle.model].filter(Boolean).join(' ') || t.vehicle.category?.name,
+        model: modelBits || t.vehicle.category?.name,
         color: t.vehicle.color,
         category: t.vehicle.category?.name,
         categorySlug: t.vehicle.category?.slug,
+        isAc: t.vehicle.isAc == null ? null : Boolean(t.vehicle.isAc),
+        seatingType: t.vehicle.seatingType || null,
+        operatorName,
       },
     });
   }
 
   return results
-    .sort((x, y) => x.etaMin - y.etaMin || new Date(x.from.eta) - new Date(y.from.eta))
+    .sort((x, y) => {
+      if (x.live !== y.live) return x.live ? -1 : 1;
+      return x.etaMin - y.etaMin || new Date(x.from.eta) - new Date(y.from.eta);
+    })
     .slice(0, 40);
 }
 

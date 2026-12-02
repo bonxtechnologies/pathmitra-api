@@ -1296,40 +1296,88 @@ async function seedFixtures(catsBySlug) {
     fromCity,
     toCity,
     stops,
+    status = 'SCHEDULED',
+    currentLat = null,
+    currentLng = null,
+    lastLocationAt = null,
+    startedAt = null,
   }) {
+    const stopRows = stops.map((s) => ({
+      seq: s.seq,
+      pointId: s.point.id,
+      name: s.point.name,
+      city: s.point.city,
+      lat: s.point.lat,
+      lng: s.point.lng,
+      offsetMin: s.offsetMin,
+      fareFromStart: s.fareFromStart,
+      scheduledAt: new Date(departAt.getTime() + s.offsetMin * 60000),
+      departedAt: s.departedAt || null,
+      arrivedAt: s.arrivedAt || null,
+    }));
     const existing = await prisma.routeTrip.findFirst({
       where: { tripNumber: code },
       include: { stops: true },
     });
-    if (existing) return existing;
+    const liveFields = {
+      status,
+      currentLat,
+      currentLng,
+      lastLocationAt,
+      startedAt: status === 'RUNNING' ? startedAt || departAt : null,
+      completedAt: null,
+      cancelledAt: null,
+      cancelledBy: null,
+      cancelReason: null,
+    };
+    if (existing) {
+      // Roll forward seed trips so re-seed keeps today/future windows fresh
+      await prisma.routeTripStop.deleteMany({ where: { tripId: existing.id } });
+      return prisma.routeTrip.update({
+        where: { id: existing.id },
+        data: {
+          driverId,
+          vehicleId,
+          seatsTotal,
+          standingTotal,
+          departAt,
+          fromCity,
+          toCity,
+          acceptParcels: true,
+          ...liveFields,
+          stops: { create: stopRows },
+        },
+        include: { stops: true },
+      });
+    }
     return prisma.routeTrip.create({
       data: {
         tripNumber: code,
         driverId,
         vehicleId,
-        status: 'SCHEDULED',
         seatsTotal,
         standingTotal,
         departAt,
         fromCity,
         toCity,
         acceptParcels: true,
-        stops: {
-          create: stops.map((s) => ({
-            seq: s.seq,
-            pointId: s.point.id,
-            name: s.point.name,
-            city: s.point.city,
-            lat: s.point.lat,
-            lng: s.point.lng,
-            offsetMin: s.offsetMin,
-            fareFromStart: s.fareFromStart,
-            scheduledAt: new Date(departAt.getTime() + s.offsetMin * 60000),
-          })),
-        },
+        ...liveFields,
+        stops: { create: stopRows },
       },
     });
   }
+
+  /** Interpolate a point along A→B (t in 0..1) for live GPS seed pins */
+  function lerpCoord(a, b, t) {
+    return {
+      lat: a.lat + (b.lat - a.lat) * t,
+      lng: a.lng + (b.lng - a.lng) * t,
+    };
+  }
+
+  /** Today + next N-1 days of marketplace schedule inventory */
+  const SCHEDULE_SEED_DAYS = 14;
+  const scheduleDayOffsets = Array.from({ length: SCHEDULE_SEED_DAYS }, (_, i) => i);
 
   if (telibandha && sarsiwa && busCat && carCat) {
     const muskan = await ensurePartnerVehicle({
@@ -1354,8 +1402,8 @@ async function seedFixtures(catsBySlug) {
       city: 'Raipur',
       plate: 'CG04BUS002',
       categoryId: busCat.id,
-      make: 'Tata',
-      model: 'Bus',
+      make: 'Volvo',
+      model: 'B11R 2+2',
       color: 'Cream',
       seatsHint: 40,
       isAc: true,
@@ -1374,7 +1422,7 @@ async function seedFixtures(catsBySlug) {
       model: 'Multi-Axle',
       color: 'Blue',
       seatsHint: 36,
-      isAc: false,
+      isAc: true,
       seatingType: 'SLEEPER',
       operatorName: 'Shivani Travels',
       lat: telibandha.lat,
@@ -1389,7 +1437,7 @@ async function seedFixtures(catsBySlug) {
       make: 'Maruti',
       model: 'Ertiga',
       color: 'White',
-      seatsHint: 6,
+      seatsHint: 6, // passenger seats excl. driver
       isAc: true,
       seatingType: 'SEATER',
       operatorName: 'City Cab AC',
@@ -1405,10 +1453,26 @@ async function seedFixtures(catsBySlug) {
       make: 'Hyundai',
       model: 'Aura',
       color: 'Silver',
-      seatsHint: 4,
+      seatsHint: 5, // passenger seats excl. driver
       isAc: false,
       seatingType: 'SEATER',
       operatorName: 'Economy Cab',
+      lat: telibandha.lat,
+      lng: telibandha.lng,
+    });
+    const cabEight = await ensurePartnerVehicle({
+      phone: '9811122895',
+      name: 'Path Cab XL',
+      city: 'Raipur',
+      plate: 'CG04CAR808',
+      categoryId: carCat.id,
+      make: 'Toyota',
+      model: 'Innova Crysta',
+      color: 'White',
+      seatsHint: 8, // passenger seats excl. driver
+      isAc: true,
+      seatingType: 'SEATER',
+      operatorName: 'Family Cab XL',
       lat: telibandha.lat,
       lng: telibandha.lng,
     });
@@ -1416,11 +1480,21 @@ async function seedFixtures(catsBySlug) {
     const day0 = new Date();
     day0.setHours(0, 0, 0, 0);
     const departures = [
+      { partner: muskan, hour: 6, min: 45, fare: 380, duration: 165, code: 'RTSBUS-MSK-M' },
       { partner: muskan, hour: 13, min: 38, fare: 400, duration: 162, code: 'RTSBUS-MSK-A' },
+      { partner: muskan, hour: 20, min: 10, fare: 420, duration: 170, code: 'RTSBUS-MSK-E' },
+      { partner: rajdhani, hour: 8, min: 20, fare: 430, duration: 155, code: 'RTSBUS-RJD-M' },
       { partner: rajdhani, hour: 14, min: 10, fare: 450, duration: 150, code: 'RTSBUS-RJD-A' },
+      { partner: rajdhani, hour: 19, min: 30, fare: 460, duration: 158, code: 'RTSBUS-RJD-E' },
+      { partner: shivani, hour: 9, min: 0, fare: 360, duration: 175, code: 'RTSBUS-SHV-M' },
       { partner: shivani, hour: 16, min: 0, fare: 380, duration: 180, code: 'RTSBUS-SHV-A' },
+      { partner: cabAc, hour: 7, min: 15, fare: 920, duration: 135, code: 'RTSCAR-AC-M' },
       { partner: cabAc, hour: 12, min: 30, fare: 980, duration: 140, code: 'RTSCAR-AC-A' },
+      { partner: cabAc, hour: 18, min: 45, fare: 1050, duration: 145, code: 'RTSCAR-AC-E' },
+      { partner: cabNonAc, hour: 10, min: 0, fare: 680, duration: 150, code: 'RTSCAR-NA-M' },
       { partner: cabNonAc, hour: 15, min: 15, fare: 720, duration: 155, code: 'RTSCAR-NA-A' },
+      { partner: cabEight, hour: 11, min: 30, fare: 1280, duration: 145, code: 'RTSCAR-XL-A' },
+      { partner: cabEight, hour: 17, min: 0, fare: 1350, duration: 150, code: 'RTSCAR-XL-E' },
       {
         partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
         hour: 11,
@@ -1430,6 +1504,14 @@ async function seedFixtures(catsBySlug) {
         code: 'RTSAUTO-A',
       },
       {
+        partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
+        hour: 16,
+        min: 30,
+        fare: 340,
+        duration: 175,
+        code: 'RTSAUTO-E',
+      },
+      {
         partner: { driver: bikeDriver, vehicle: bikeVehicle, seatsHint: 1 },
         hour: 10,
         min: 20,
@@ -1437,9 +1519,17 @@ async function seedFixtures(catsBySlug) {
         duration: 165,
         code: 'RTSBIKE-A',
       },
+      {
+        partner: { driver: bikeDriver, vehicle: bikeVehicle, seatsHint: 1 },
+        hour: 14,
+        min: 50,
+        fare: 260,
+        duration: 160,
+        code: 'RTSBIKE-E',
+      },
     ];
 
-    for (const dayOffset of [0, 1]) {
+    for (const dayOffset of scheduleDayOffsets) {
       for (const d of departures) {
         const departAt = new Date(day0.getTime() + dayOffset * 86400000);
         departAt.setHours(d.hour, d.min, 0, 0);
@@ -1463,7 +1553,7 @@ async function seedFixtures(catsBySlug) {
               { seq: 0, point: telibandha, offsetMin: 0, fareFromStart: 0 },
               { seq: 1, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
             ];
-        const code = `${d.code}${dayOffset === 0 ? '0' : '1'}`;
+        const code = `${d.code}-D${dayOffset}`;
         await ensureScheduleTrip({
           code,
           driverId: d.partner.driver.id,
@@ -1477,7 +1567,125 @@ async function seedFixtures(catsBySlug) {
         });
       }
     }
-    console.log('Schedule marketplace seed: Telibandha → Sarsiwa bus/car/auto/bike trips (today + tomorrow)');
+    console.log(`Schedule marketplace seed: Telibandha → Sarsiwa bus/car/auto/bike (${SCHEDULE_SEED_DAYS} days)`);
+
+    // —— Live / RUNNING shared trips (seats left + fresh GPS) for schedule results ——
+    const nowLive = new Date();
+    const liveDefs = [
+      {
+        code: 'RTSLIVE-BUS-MSK',
+        partner: muskan,
+        seatsTotal: 51,
+        standingTotal: 8,
+        fare: 400,
+        duration: 165,
+        progress: 0.12,
+        via: Boolean(bhilai),
+      },
+      {
+        code: 'RTSLIVE-CAR-AC',
+        partner: cabAc,
+        seatsTotal: 6,
+        standingTotal: 0,
+        fare: 980,
+        duration: 140,
+        progress: 0.28,
+        via: false,
+      },
+      {
+        code: 'RTSLIVE-CAR-XL',
+        partner: cabEight,
+        seatsTotal: 8,
+        standingTotal: 0,
+        fare: 1280,
+        duration: 145,
+        progress: 0.45,
+        via: Boolean(bhilai),
+      },
+      {
+        code: 'RTSLIVE-AUTO',
+        partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
+        seatsTotal: 3,
+        standingTotal: 0,
+        fare: 360,
+        duration: 170,
+        progress: 0.18,
+        via: false,
+      },
+      {
+        code: 'RTSLIVE-BIKE',
+        partner: { driver: bikeDriver, vehicle: bikeVehicle, seatsHint: 1 },
+        seatsTotal: 1,
+        standingTotal: 0,
+        fare: 260,
+        duration: 160,
+        progress: 0.22,
+        via: false,
+      },
+    ];
+
+    for (const d of liveDefs) {
+      const departAt = new Date(nowLive.getTime() - Math.round(d.duration * d.progress) * 60000);
+      const startedAt = departAt;
+      const stops =
+        d.via && bhilai
+          ? [
+              {
+                seq: 0,
+                point: telibandha,
+                offsetMin: 0,
+                fareFromStart: 0,
+                departedAt: d.progress > 0.05 ? startedAt : null,
+              },
+              {
+                seq: 1,
+                point: bhilai,
+                offsetMin: Math.round(d.duration * 0.45),
+                fareFromStart: Math.round(d.fare * 0.55),
+                departedAt:
+                  d.progress > 0.5
+                    ? new Date(departAt.getTime() + Math.round(d.duration * 0.45) * 60000)
+                    : null,
+              },
+              { seq: 2, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
+            ]
+          : [
+              {
+                seq: 0,
+                point: telibandha,
+                offsetMin: 0,
+                fareFromStart: 0,
+                departedAt: null,
+              },
+              { seq: 1, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
+            ];
+      const fromPt = d.via && bhilai && d.progress >= 0.45 ? bhilai : telibandha;
+      const toPt = d.via && bhilai && d.progress < 0.45 ? bhilai : sarsiwa;
+      const localT =
+        d.via && bhilai
+          ? d.progress < 0.45
+            ? d.progress / 0.45
+            : (d.progress - 0.45) / 0.55
+          : d.progress;
+      const pin = lerpCoord(fromPt, toPt, Math.min(0.95, Math.max(0.05, localT)));
+      await ensureScheduleTrip({
+        code: d.code,
+        driverId: d.partner.driver.id,
+        vehicleId: d.partner.vehicle.id,
+        seatsTotal: d.seatsTotal || d.partner.seatsHint,
+        standingTotal: d.standingTotal,
+        departAt,
+        fromCity: telibandha.city,
+        toCity: sarsiwa.city,
+        stops,
+        status: 'RUNNING',
+        currentLat: pin.lat,
+        currentLng: pin.lng,
+        lastLocationAt: nowLive,
+        startedAt,
+      });
+    }
+    console.log('Live shared-seat seed: RUNNING bus/car/auto/bike with GPS on Telibandha → Sarsiwa');
 
     // Bilaspur → Raipur corridor (bus / car / auto)
     const bilaspurPt =
@@ -1491,22 +1699,37 @@ async function seedFixtures(catsBySlug) {
 
     if (bilaspurPt && raipurPt) {
       const brDepartures = [
-        { partner: muskan, hour: 7, min: 30, fare: 280, duration: 150, code: 'RTSBR-BUS-MSK' },
-        { partner: rajdhani, hour: 9, min: 15, fare: 320, duration: 145, code: 'RTSBR-BUS-RJD' },
-        { partner: shivani, hour: 18, min: 0, fare: 260, duration: 165, code: 'RTSBR-BUS-SHV' },
-        { partner: cabAc, hour: 8, min: 0, fare: 1850, duration: 130, code: 'RTSBR-CAR-AC' },
-        { partner: cabNonAc, hour: 11, min: 30, fare: 1450, duration: 140, code: 'RTSBR-CAR-NA' },
+        { partner: muskan, hour: 7, min: 30, fare: 280, duration: 150, code: 'RTSBR-BUS-MSK-M' },
+        { partner: muskan, hour: 13, min: 0, fare: 300, duration: 155, code: 'RTSBR-BUS-MSK-A' },
+        { partner: muskan, hour: 20, min: 15, fare: 310, duration: 160, code: 'RTSBR-BUS-MSK-E' },
+        { partner: rajdhani, hour: 9, min: 15, fare: 320, duration: 145, code: 'RTSBR-BUS-RJD-M' },
+        { partner: rajdhani, hour: 15, min: 40, fare: 340, duration: 148, code: 'RTSBR-BUS-RJD-A' },
+        { partner: shivani, hour: 11, min: 0, fare: 250, duration: 170, code: 'RTSBR-BUS-SHV-M' },
+        { partner: shivani, hour: 18, min: 0, fare: 260, duration: 165, code: 'RTSBR-BUS-SHV-E' },
+        { partner: cabAc, hour: 8, min: 0, fare: 1850, duration: 130, code: 'RTSBR-CAR-AC-M' },
+        { partner: cabAc, hour: 16, min: 20, fare: 1950, duration: 135, code: 'RTSBR-CAR-AC-E' },
+        { partner: cabNonAc, hour: 11, min: 30, fare: 1450, duration: 140, code: 'RTSBR-CAR-NA-A' },
+        { partner: cabEight, hour: 9, min: 45, fare: 2200, duration: 135, code: 'RTSBR-CAR-XL-M' },
+        { partner: cabEight, hour: 17, min: 30, fare: 2350, duration: 140, code: 'RTSBR-CAR-XL-E' },
         {
           partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
-          hour: 6,
-          min: 45,
-          fare: 420,
+          hour: 12,
+          min: 0,
+          fare: 450,
           duration: 160,
-          code: 'RTSBR-AUTO',
+          code: 'RTSBR-AUTO-A',
+        },
+        {
+          partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
+          hour: 17,
+          min: 15,
+          fare: 480,
+          duration: 165,
+          code: 'RTSBR-AUTO-E',
         },
       ];
 
-      for (const dayOffset of [0, 1]) {
+      for (const dayOffset of scheduleDayOffsets) {
         for (const d of brDepartures) {
           const departAt = new Date(day0.getTime() + dayOffset * 86400000);
           departAt.setHours(d.hour, d.min, 0, 0);
@@ -1530,7 +1753,7 @@ async function seedFixtures(catsBySlug) {
                 { seq: 1, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
               ];
           await ensureScheduleTrip({
-            code: `${d.code}${dayOffset === 0 ? '0' : '1'}`,
+            code: `${d.code}-D${dayOffset}`,
             driverId: d.partner.driver.id,
             vehicleId: d.partner.vehicle.id,
             seatsTotal: d.partner.seatsHint,
@@ -1542,7 +1765,136 @@ async function seedFixtures(catsBySlug) {
           });
         }
       }
-      console.log('Schedule marketplace seed: Bilaspur → Raipur bus/car/auto trips (today + tomorrow)');
+      console.log(`Schedule marketplace seed: Bilaspur → Raipur bus/car/auto (${SCHEDULE_SEED_DAYS} days)`);
+
+      // Live / RUNNING shared trips on Bilaspur → Raipur (GPS + seats left)
+      const nowBr = new Date();
+      const brLiveDefs = [
+        {
+          code: 'RTSBRLIVE-BUS-MSK',
+          partner: muskan,
+          seatsTotal: 51,
+          standingTotal: 10,
+          fare: 300,
+          duration: 155,
+          progress: 0.15,
+          via: Boolean(bhataparaPt),
+        },
+        {
+          code: 'RTSBRLIVE-BUS-RJD',
+          partner: rajdhani,
+          seatsTotal: 40,
+          standingTotal: 0,
+          fare: 340,
+          duration: 148,
+          progress: 0.35,
+          via: Boolean(bhataparaPt),
+        },
+        {
+          code: 'RTSBRLIVE-BUS-SHV',
+          partner: shivani,
+          seatsTotal: 36,
+          standingTotal: 0,
+          fare: 260,
+          duration: 165,
+          progress: 0.22,
+          via: false,
+        },
+        {
+          code: 'RTSBRLIVE-CAR-AC',
+          partner: cabAc,
+          seatsTotal: 6,
+          standingTotal: 0,
+          fare: 1950,
+          duration: 135,
+          progress: 0.3,
+          via: false,
+        },
+        {
+          code: 'RTSBRLIVE-CAR-XL',
+          partner: cabEight,
+          seatsTotal: 8,
+          standingTotal: 0,
+          fare: 2350,
+          duration: 140,
+          progress: 0.42,
+          via: Boolean(bhataparaPt),
+        },
+        {
+          code: 'RTSBRLIVE-AUTO',
+          partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
+          seatsTotal: 3,
+          standingTotal: 0,
+          fare: 480,
+          duration: 165,
+          progress: 0.2,
+          via: false,
+        },
+      ];
+
+      for (const d of brLiveDefs) {
+        const departAt = new Date(nowBr.getTime() - Math.round(d.duration * d.progress) * 60000);
+        const startedAt = departAt;
+        const mid = bhataparaPt;
+        const stops =
+          d.via && mid
+            ? [
+                {
+                  seq: 0,
+                  point: bilaspurPt,
+                  offsetMin: 0,
+                  fareFromStart: 0,
+                  departedAt: d.progress > 0.05 ? startedAt : null,
+                },
+                {
+                  seq: 1,
+                  point: mid,
+                  offsetMin: Math.round(d.duration * 0.45),
+                  fareFromStart: Math.round(d.fare * 0.5),
+                  departedAt:
+                    d.progress > 0.5
+                      ? new Date(departAt.getTime() + Math.round(d.duration * 0.45) * 60000)
+                      : null,
+                },
+                { seq: 2, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
+              ]
+            : [
+                {
+                  seq: 0,
+                  point: bilaspurPt,
+                  offsetMin: 0,
+                  fareFromStart: 0,
+                  departedAt: null,
+                },
+                { seq: 1, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
+              ];
+        const fromPt = d.via && mid && d.progress >= 0.45 ? mid : bilaspurPt;
+        const toPt = d.via && mid && d.progress < 0.45 ? mid : raipurPt;
+        const localT =
+          d.via && mid
+            ? d.progress < 0.45
+              ? d.progress / 0.45
+              : (d.progress - 0.45) / 0.55
+            : d.progress;
+        const pin = lerpCoord(fromPt, toPt, Math.min(0.95, Math.max(0.05, localT)));
+        await ensureScheduleTrip({
+          code: d.code,
+          driverId: d.partner.driver.id,
+          vehicleId: d.partner.vehicle.id,
+          seatsTotal: d.seatsTotal || d.partner.seatsHint,
+          standingTotal: d.standingTotal,
+          departAt,
+          fromCity: bilaspurPt.city,
+          toCity: raipurPt.city,
+          stops,
+          status: 'RUNNING',
+          currentLat: pin.lat,
+          currentLng: pin.lng,
+          lastLocationAt: nowBr,
+          startedAt,
+        });
+      }
+      console.log('Live shared-seat seed: RUNNING bus/car/auto with GPS on Bilaspur → Raipur');
     }
   }
 
@@ -1640,7 +1992,7 @@ async function seedFixtures(catsBySlug) {
   console.log('  Partner    9811122882  (Car, UNDER_REVIEW — Approvals queue)');
   console.log('  Partner    9811122883  (Auto, REUPLOAD_REQUIRED)');
   console.log('  Bus ops    9811122890–92  (Muskan / Rajdhani / Shivani)');
-  console.log('  Cab ops    9811122893–94  (AC / Non-AC car corridor)');
+  console.log('  Cab ops    9811122893–95  (AC / Non-AC / XL 8-seater car corridor)');
   console.log('  Coupons    WELCOME50, PATH10, WEEKEND25');
   console.log('  CRM data   withdrawals, complaints, SOS, live rides');
   console.log('  Heatmap    Bilaspur + Raipur demand cells (re-seed refreshes timestamps)');
