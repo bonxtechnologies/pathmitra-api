@@ -1689,6 +1689,33 @@ async function seedFixtures(catsBySlug) {
       allPoints.find((p) => /raipur railway/i.test(p.name)) ||
       telibandha;
     const bhataparaPt = allPoints.find((p) => /bhatapara/i.test(p.name)) || null;
+    const simgaPt = allPoints.find((p) => /simga/i.test(p.name)) || null;
+
+    /** Bilaspur → Bhatapara → Simga → Raipur (mid-corridor board e.g. Simga → Raipur) */
+    function buildBrStops(duration, fare, { live = false } = {}) {
+      const chain = [bilaspurPt, bhataparaPt, simgaPt, raipurPt].filter(Boolean);
+      const n = chain.length;
+      const timeF =
+        n === 4 ? [0, 0.38, 0.62, 1] : n === 3 ? [0, 0.5, 1] : [0, 1];
+      const fareF =
+        n === 4 ? [0, 0.4, 0.65, 1] : n === 3 ? [0, 0.55, 1] : [0, 1];
+      return chain.map((point, i) => ({
+        seq: i,
+        point,
+        offsetMin: Math.round(duration * timeF[i]),
+        fareFromStart: Math.round(fare * fareF[i]),
+        ...(live ? { departedAt: null } : {}),
+      }));
+    }
+
+    function pinAlongBrStops(stops, progress) {
+      const pts = stops.map((s) => s.point);
+      if (pts.length < 2) return { lat: bilaspurPt.lat, lng: bilaspurPt.lng };
+      const clamped = Math.min(0.95, Math.max(0.03, progress));
+      const x = clamped * (pts.length - 1);
+      const i = Math.min(pts.length - 2, Math.floor(x));
+      return lerpCoord(pts[i], pts[i + 1], x - i);
+    }
 
     if (bilaspurPt && raipurPt) {
       const brDepartures = [
@@ -1729,22 +1756,7 @@ async function seedFixtures(catsBySlug) {
           if (dayOffset === 0 && departAt.getTime() < Date.now() + 20 * 60000) {
             departAt.setTime(Date.now() + (75 + d.min) * 60000);
           }
-          const viaMid = d.code.includes('RJD') && bhataparaPt;
-          const stops = viaMid
-            ? [
-                { seq: 0, point: bilaspurPt, offsetMin: 0, fareFromStart: 0 },
-                {
-                  seq: 1,
-                  point: bhataparaPt,
-                  offsetMin: Math.round(d.duration * 0.45),
-                  fareFromStart: Math.round(d.fare * 0.5),
-                },
-                { seq: 2, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
-              ]
-            : [
-                { seq: 0, point: bilaspurPt, offsetMin: 0, fareFromStart: 0 },
-                { seq: 1, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
-              ];
+          const stops = buildBrStops(d.duration, d.fare);
           await ensureScheduleTrip({
             code: `${d.code}-D${dayOffset}`,
             driverId: d.partner.driver.id,
@@ -1758,10 +1770,12 @@ async function seedFixtures(catsBySlug) {
           });
         }
       }
-      console.log(`Schedule marketplace seed: Bilaspur → Raipur bus/car/auto (${SCHEDULE_SEED_DAYS} days)`);
+      console.log(
+        `Schedule marketplace seed: Bilaspur → Raipur bus/car/auto via Bhatapara/Simga (${SCHEDULE_SEED_DAYS} days)`
+      );
 
       // Live / RUNNING shared trips on Bilaspur → Raipur (GPS + seats left).
-      // Keep origin boardable so schedule search from Bilaspur shows Live badge.
+      // Stops stay boardable (incl. Simga) so mid-corridor search can join.
       const nowBr = new Date();
       const brLiveDefs = [
         {
@@ -1772,7 +1786,6 @@ async function seedFixtures(catsBySlug) {
           fare: 300,
           duration: 155,
           progress: 0.08,
-          via: Boolean(bhataparaPt),
         },
         {
           code: 'RTSBRLIVE-BUS-RJD',
@@ -1781,8 +1794,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 340,
           duration: 148,
-          progress: 0.12,
-          via: Boolean(bhataparaPt),
+          progress: 0.35,
         },
         {
           code: 'RTSBRLIVE-BUS-SHV',
@@ -1791,8 +1803,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 260,
           duration: 165,
-          progress: 0.1,
-          via: false,
+          progress: 0.55,
         },
         {
           code: 'RTSBRLIVE-CAR-AC',
@@ -1801,8 +1812,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 1950,
           duration: 135,
-          progress: 0.09,
-          via: false,
+          progress: 0.2,
         },
         {
           code: 'RTSBRLIVE-CAR-XL',
@@ -1811,8 +1821,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 2350,
           duration: 140,
-          progress: 0.11,
-          via: Boolean(bhataparaPt),
+          progress: 0.48,
         },
         {
           code: 'RTSBRLIVE-AUTO',
@@ -1821,49 +1830,22 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 480,
           duration: 165,
-          progress: 0.07,
-          via: false,
+          progress: 0.15,
         },
       ];
 
       for (const d of brLiveDefs) {
         const departAt = new Date(nowBr.getTime() - Math.round(d.duration * d.progress) * 60000);
         const startedAt = departAt;
-        const mid = bhataparaPt;
-        // Origin stays open for boarding (demo Live badge from Bilaspur pickup)
-        const stops =
-          d.via && mid
-            ? [
-                {
-                  seq: 0,
-                  point: bilaspurPt,
-                  offsetMin: 0,
-                  fareFromStart: 0,
-                  departedAt: null,
-                },
-                {
-                  seq: 1,
-                  point: mid,
-                  offsetMin: Math.round(d.duration * 0.45),
-                  fareFromStart: Math.round(d.fare * 0.5),
-                  departedAt: null,
-                },
-                { seq: 2, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
-              ]
-            : [
-                {
-                  seq: 0,
-                  point: bilaspurPt,
-                  offsetMin: 0,
-                  fareFromStart: 0,
-                  departedAt: null,
-                },
-                { seq: 1, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
-              ];
-        const fromPt = bilaspurPt;
-        const toPt = d.via && mid ? mid : raipurPt;
-        const localT = Math.min(0.35, Math.max(0.04, d.progress / (d.via && mid ? 0.45 : 1)));
-        const pin = lerpCoord(fromPt, toPt, localT);
+        const stops = buildBrStops(d.duration, d.fare, { live: true });
+        // Mark stops behind the vehicle as departed so board is at/after current progress
+        const passed = d.progress * (stops.length - 1);
+        for (const s of stops) {
+          if (s.seq < stops.length - 1 && s.seq < passed - 0.2) {
+            s.departedAt = new Date(departAt.getTime() + s.offsetMin * 60000);
+          }
+        }
+        const pin = pinAlongBrStops(stops, d.progress);
         await ensureScheduleTrip({
           code: d.code,
           driverId: d.partner.driver.id,
@@ -1881,7 +1863,7 @@ async function seedFixtures(catsBySlug) {
           startedAt,
         });
       }
-      console.log('Live shared-seat seed: RUNNING bus/car/auto with GPS on Bilaspur → Raipur');
+      console.log('Live shared-seat seed: RUNNING bus/car/auto with GPS on Bilaspur → Raipur (via Simga)');
     }
   }
 
