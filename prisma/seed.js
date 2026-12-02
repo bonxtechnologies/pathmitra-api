@@ -1570,6 +1570,7 @@ async function seedFixtures(catsBySlug) {
     console.log(`Schedule marketplace seed: Telibandha → Sarsiwa bus/car/auto/bike (${SCHEDULE_SEED_DAYS} days)`);
 
     // —— Live / RUNNING shared trips (seats left + fresh GPS) for schedule results ——
+    // Keep Telibandha boardable so Live badge shows for that corridor search.
     const nowLive = new Date();
     const liveDefs = [
       {
@@ -1579,7 +1580,7 @@ async function seedFixtures(catsBySlug) {
         standingTotal: 8,
         fare: 400,
         duration: 165,
-        progress: 0.12,
+        progress: 0.08,
         via: Boolean(bhilai),
       },
       {
@@ -1589,7 +1590,7 @@ async function seedFixtures(catsBySlug) {
         standingTotal: 0,
         fare: 980,
         duration: 140,
-        progress: 0.28,
+        progress: 0.1,
         via: false,
       },
       {
@@ -1599,7 +1600,7 @@ async function seedFixtures(catsBySlug) {
         standingTotal: 0,
         fare: 1280,
         duration: 145,
-        progress: 0.45,
+        progress: 0.12,
         via: Boolean(bhilai),
       },
       {
@@ -1609,7 +1610,7 @@ async function seedFixtures(catsBySlug) {
         standingTotal: 0,
         fare: 360,
         duration: 170,
-        progress: 0.18,
+        progress: 0.07,
         via: false,
       },
       {
@@ -1619,7 +1620,7 @@ async function seedFixtures(catsBySlug) {
         standingTotal: 0,
         fare: 260,
         duration: 160,
-        progress: 0.22,
+        progress: 0.09,
         via: false,
       },
     ];
@@ -1635,17 +1636,14 @@ async function seedFixtures(catsBySlug) {
                 point: telibandha,
                 offsetMin: 0,
                 fareFromStart: 0,
-                departedAt: d.progress > 0.05 ? startedAt : null,
+                departedAt: null,
               },
               {
                 seq: 1,
                 point: bhilai,
                 offsetMin: Math.round(d.duration * 0.45),
                 fareFromStart: Math.round(d.fare * 0.55),
-                departedAt:
-                  d.progress > 0.5
-                    ? new Date(departAt.getTime() + Math.round(d.duration * 0.45) * 60000)
-                    : null,
+                departedAt: null,
               },
               { seq: 2, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
             ]
@@ -1659,15 +1657,10 @@ async function seedFixtures(catsBySlug) {
               },
               { seq: 1, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
             ];
-      const fromPt = d.via && bhilai && d.progress >= 0.45 ? bhilai : telibandha;
-      const toPt = d.via && bhilai && d.progress < 0.45 ? bhilai : sarsiwa;
-      const localT =
-        d.via && bhilai
-          ? d.progress < 0.45
-            ? d.progress / 0.45
-            : (d.progress - 0.45) / 0.55
-          : d.progress;
-      const pin = lerpCoord(fromPt, toPt, Math.min(0.95, Math.max(0.05, localT)));
+      const fromPt = telibandha;
+      const toPt = d.via && bhilai ? bhilai : sarsiwa;
+      const localT = Math.min(0.35, Math.max(0.04, d.progress / (d.via && bhilai ? 0.45 : 1)));
+      const pin = lerpCoord(fromPt, toPt, localT);
       await ensureScheduleTrip({
         code: d.code,
         driverId: d.partner.driver.id,
@@ -1767,7 +1760,8 @@ async function seedFixtures(catsBySlug) {
       }
       console.log(`Schedule marketplace seed: Bilaspur → Raipur bus/car/auto (${SCHEDULE_SEED_DAYS} days)`);
 
-      // Live / RUNNING shared trips on Bilaspur → Raipur (GPS + seats left)
+      // Live / RUNNING shared trips on Bilaspur → Raipur (GPS + seats left).
+      // Keep origin boardable so schedule search from Bilaspur shows Live badge.
       const nowBr = new Date();
       const brLiveDefs = [
         {
@@ -1777,7 +1771,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 10,
           fare: 300,
           duration: 155,
-          progress: 0.15,
+          progress: 0.08,
           via: Boolean(bhataparaPt),
         },
         {
@@ -1787,7 +1781,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 340,
           duration: 148,
-          progress: 0.35,
+          progress: 0.12,
           via: Boolean(bhataparaPt),
         },
         {
@@ -1797,7 +1791,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 260,
           duration: 165,
-          progress: 0.22,
+          progress: 0.1,
           via: false,
         },
         {
@@ -1807,7 +1801,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 1950,
           duration: 135,
-          progress: 0.3,
+          progress: 0.09,
           via: false,
         },
         {
@@ -1817,7 +1811,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 2350,
           duration: 140,
-          progress: 0.42,
+          progress: 0.11,
           via: Boolean(bhataparaPt),
         },
         {
@@ -1827,7 +1821,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 480,
           duration: 165,
-          progress: 0.2,
+          progress: 0.07,
           via: false,
         },
       ];
@@ -1836,6 +1830,7 @@ async function seedFixtures(catsBySlug) {
         const departAt = new Date(nowBr.getTime() - Math.round(d.duration * d.progress) * 60000);
         const startedAt = departAt;
         const mid = bhataparaPt;
+        // Origin stays open for boarding (demo Live badge from Bilaspur pickup)
         const stops =
           d.via && mid
             ? [
@@ -1844,17 +1839,14 @@ async function seedFixtures(catsBySlug) {
                   point: bilaspurPt,
                   offsetMin: 0,
                   fareFromStart: 0,
-                  departedAt: d.progress > 0.05 ? startedAt : null,
+                  departedAt: null,
                 },
                 {
                   seq: 1,
                   point: mid,
                   offsetMin: Math.round(d.duration * 0.45),
                   fareFromStart: Math.round(d.fare * 0.5),
-                  departedAt:
-                    d.progress > 0.5
-                      ? new Date(departAt.getTime() + Math.round(d.duration * 0.45) * 60000)
-                      : null,
+                  departedAt: null,
                 },
                 { seq: 2, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
               ]
@@ -1868,15 +1860,10 @@ async function seedFixtures(catsBySlug) {
                 },
                 { seq: 1, point: raipurPt, offsetMin: d.duration, fareFromStart: d.fare },
               ];
-        const fromPt = d.via && mid && d.progress >= 0.45 ? mid : bilaspurPt;
-        const toPt = d.via && mid && d.progress < 0.45 ? mid : raipurPt;
-        const localT =
-          d.via && mid
-            ? d.progress < 0.45
-              ? d.progress / 0.45
-              : (d.progress - 0.45) / 0.55
-            : d.progress;
-        const pin = lerpCoord(fromPt, toPt, Math.min(0.95, Math.max(0.05, localT)));
+        const fromPt = bilaspurPt;
+        const toPt = d.via && mid ? mid : raipurPt;
+        const localT = Math.min(0.35, Math.max(0.04, d.progress / (d.via && mid ? 0.45 : 1)));
+        const pin = lerpCoord(fromPt, toPt, localT);
         await ensureScheduleTrip({
           code: d.code,
           driverId: d.partner.driver.id,

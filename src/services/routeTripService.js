@@ -177,22 +177,27 @@ function resolveAccommodation(trip, raw, { allowStanding = true } = {}) {
 /**
  * ETA minutes until vehicle reaches a stop.
  * Prefer live GPS when fresh; else scheduled time + delay.
+ * RUNNING trips keep GPS usable longer so demo / mid-trip pins don't vanish after 10 min.
  */
 function etaMinutesToStop(trip, stop) {
   const now = Date.now();
   if (stop.departedAt) return -1;
   const gpsAge = trip.lastLocationAt ? now - new Date(trip.lastLocationAt).getTime() : Infinity;
+  const gpsMaxAgeMs = trip.status === 'RUNNING' ? 2 * 60 * 60_000 : 10 * 60_000;
   if (
     Number.isFinite(trip.currentLat)
     && Number.isFinite(trip.currentLng)
-    && gpsAge < 10 * 60_000
+    && gpsAge < gpsMaxAgeMs
   ) {
     const distKm = haversineKm(trip.currentLat, trip.currentLng, stop.lat, stop.lng);
     const speed = AVG_HIGHWAY_KMH;
     return Math.max(0, Math.round((distKm / speed) * 60));
   }
   const eta = stopEta(stop, trip.delayMin || 0).getTime();
-  return Math.round((eta - now) / 60000);
+  const mins = Math.round((eta - now) / 60000);
+  // Still joinable mid-corridor even if timetable is already past
+  if (trip.status === 'RUNNING' && mins < 0) return 0;
+  return mins;
 }
 
 // ---------- Wallet inside a transaction ----------
@@ -1679,7 +1684,8 @@ async function searchNearNow(user, q = {}) {
       Number.isFinite(t.currentLat)
       && Number.isFinite(t.currentLng)
       && t.lastLocationAt
-      && Date.now() - new Date(t.lastLocationAt).getTime() < 15 * 60_000;
+      && Date.now() - new Date(t.lastLocationAt).getTime()
+        < (t.status === 'RUNNING' ? 2 * 60 * 60_000 : 15 * 60_000);
     const live = t.status === 'RUNNING' || gpsFresh;
     const operatorName = t.vehicle?.operatorName || null;
     const modelBits = [t.vehicle.make, t.vehicle.model].filter(Boolean).join(' ');
@@ -2024,6 +2030,7 @@ module.exports = {
   manifest,
   search,
   searchNearNow,
+  etaMinutesToStop,
   tripForPassenger,
   book,
   cancelPreview,

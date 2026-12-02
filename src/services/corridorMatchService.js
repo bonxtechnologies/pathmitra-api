@@ -176,12 +176,25 @@ function publicTripCard(t, stretch, s, { reveal = false, rating = null, routeTri
   // Schedule marketplace: show operator / owner name; phone & plate stay private until accept
   const listName = operatorName || driverName || 'Partner';
   const modelBits = [t.vehicle?.make, t.vehicle?.model].filter(Boolean).join(' ');
+  const live = t.status === 'RUNNING';
+  const gpsFresh =
+    Number.isFinite(t.currentLat)
+    && Number.isFinite(t.currentLng)
+    && t.lastLocationAt
+    && Date.now() - new Date(t.lastLocationAt).getTime() < 2 * 60 * 60_000;
+  const etaRaw = live ? routeTripService.etaMinutesToStop(t, stretch.a) : null;
   return {
     tripId: t.id,
     tripNumber: t.tripNumber,
     status: t.status,
     departAt: t.departAt,
     delayMin: t.delayMin,
+    live,
+    nearNow: live,
+    etaMin: etaRaw != null && etaRaw >= 0 ? etaRaw : live ? 0 : null,
+    location: gpsFresh
+      ? { lat: t.currentLat, lng: t.currentLng, at: t.lastLocationAt }
+      : null,
     seatsTotal: t.seatsTotal,
     standingTotal: t.standingTotal || 0,
     seatsLeft: avail.seatsLeft,
@@ -333,8 +346,12 @@ async function matchTrips(user, q = {}) {
     const radius = isFlexibleCategory(slug, s) ? Math.max(boardR, flexR) : boardR;
     const stretch = bestStretch(t, from, to, radius);
     if (!stretch) continue;
-    if (new Date(stretch.a.scheduledAt).getTime() < now + 5 * 60000) continue;
-    if (new Date(stretch.a.scheduledAt) < start || new Date(stretch.a.scheduledAt) >= end) continue;
+    const boardAt = new Date(stretch.a.scheduledAt).getTime();
+    const isLive = t.status === 'RUNNING';
+    // Scheduled: must still be boardable soon. Live RUNNING: keep showing seats left mid-corridor.
+    if (!isLive && boardAt < now + 5 * 60000) continue;
+    if (!isLive && (boardAt < start.getTime() || boardAt >= end.getTime())) continue;
+    if (isLive && (new Date(t.departAt) < start || new Date(t.departAt) >= end)) continue;
     const avail = availability(t, stretch.a.seq, stretch.b.seq);
     if (accommodation === 'STANDING') {
       if ((avail.standingLeft || 0) < seats) continue;
