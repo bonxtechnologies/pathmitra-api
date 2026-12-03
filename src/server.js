@@ -160,6 +160,10 @@ if (servesHttpApi()) {
   app.use('/api/corridor', corridorRoutes);
   app.use('/api/safety', safetyRoutes);
   app.use('/api/referrals', require('./routes/referrals'));
+  // Render demo only — never mounted in production
+  if (!config.isProd && process.env.NODE_ENV !== 'production') {
+    app.use('/api/dev', require('./routes/devSeed'));
+  }
   app.use('/api', miscRoutes);
   app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'Not found' }));
 } else {
