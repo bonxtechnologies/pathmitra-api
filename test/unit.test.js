@@ -49,7 +49,7 @@ test('upload rejects disallowed types and oversize files', async () => {
   const storage = require('../src/services/storageService');
   await assert.rejects(
     storage.createUpload({ purpose: 'KYC', ownerId: 'd', contentType: 'text/html' }),
-    /Only JPG/
+    /Unsupported file type/
   );
   await assert.rejects(
     storage.createUpload({ purpose: 'KYC', ownerId: 'd', contentType: 'image/png', size: 50 * 1024 * 1024 }),
@@ -100,10 +100,17 @@ test('cash ride settlement re-runs on retry and reimburses coupon discounts to t
     customer: { user: { wallet: { id: 'w-cust' } } },
   };
   const calls = [];
-  const saved = { findUnique: prisma.ride.findUnique, credit: walletService.credit, debit: walletService.debit };
+  const saved = {
+    findUnique: prisma.ride.findUnique,
+    withLockedWallets: walletService.withLockedWallets,
+    creditInTx: walletService.creditInTx,
+    debitInTx: walletService.debitInTx,
+  };
   prisma.ride.findUnique = async () => ({ ...ride });
-  walletService.credit = async (walletId, amount, type) => calls.push(['credit', walletId, amount, type]);
-  walletService.debit = async (walletId, amount, type) => calls.push(['debit', walletId, amount, type]);
+  // Settlement uses a locked txn + *InTx helpers (not top-level credit/debit)
+  walletService.withLockedWallets = async (_ids, fn) => fn({}, {});
+  walletService.creditInTx = async (_tx, walletId, amount, type) => calls.push(['credit', walletId, amount, type]);
+  walletService.debitInTx = async (_tx, walletId, amount, type) => calls.push(['debit', walletId, amount, type]);
   try {
     await rideService.completeRide('r-cash');
     assert.deepEqual(calls, [
@@ -113,7 +120,11 @@ test('cash ride settlement re-runs on retry and reimburses coupon discounts to t
     ]);
   } finally {
     Object.assign(prisma.ride, { findUnique: saved.findUnique });
-    Object.assign(walletService, { credit: saved.credit, debit: saved.debit });
+    Object.assign(walletService, {
+      withLockedWallets: saved.withLockedWallets,
+      creditInTx: saved.creditInTx,
+      debitInTx: saved.debitInTx,
+    });
   }
 });
 
@@ -121,42 +132,58 @@ test('UPI QR payment credits the full fare to the partner exactly once', async (
   const prisma = require('../src/config/db');
   const walletService = require('../src/services/walletService');
   const ridePaymentService = require('../src/services/ridePaymentService');
+  const notificationService = require('../src/services/notificationService');
   const event = {
     event: 'qr_code.credited',
     payload: { qr_code: { entity: { id: 'qr_1' } }, payment: { entity: { id: 'pay_1', amount: 15000 } } },
   };
-  const payment = { id: 'p-1', amount: 150, userId: 'u-cust', referenceId: 'r-upi', razorpayQrId: 'qr_1' };
+  const payment = {
+    id: 'p-1', amount: 150, userId: 'u-cust', referenceId: 'r-upi', razorpayQrId: 'qr_1', purpose: 'RIDE_PAYMENT',
+  };
   let claimed = false;
   const calls = [];
   const saved = {
     pFind: prisma.payment.findFirst,
-    pUpdateMany: prisma.payment.updateMany,
-    rFind: prisma.ride.findUnique,
-    rUpdate: prisma.ride.update,
-    ensure: walletService.ensureWallet,
-    credit: walletService.credit,
+    tx: prisma.$transaction,
+    ensureTx: walletService.ensureWalletTx,
+    creditInTx: walletService.creditInTx,
+    notify: notificationService.notifyUser,
   };
   prisma.payment.findFirst = async () => payment;
-  prisma.payment.updateMany = async () => {
-    if (claimed) return { count: 0 };
-    claimed = true;
-    return { count: 1 };
+  walletService.ensureWalletTx = async () => ({ id: 'w-drv' });
+  walletService.creditInTx = async (_tx, walletId, amount, type) => calls.push(['credit', walletId, amount, type]);
+  notificationService.notifyUser = async () => {};
+  prisma.$transaction = async (fn) => {
+    const tx = {
+      payment: {
+        updateMany: async () => {
+          if (claimed) return { count: 0 };
+          claimed = true;
+          return { count: 1 };
+        },
+      },
+      ride: {
+        findUnique: async () => ({ id: 'r-upi', rideNumber: 'PMU1', driverId: 'd-1', driver: { userId: 'u-drv' } }),
+        updateMany: async ({ data }) => {
+          calls.push(['ride', data.paymentStatus, data.paidVia]);
+          return { count: 1 };
+        },
+      },
+    };
+    return fn(tx);
   };
-  prisma.ride.findUnique = async () => ({ id: 'r-upi', rideNumber: 'PMU1', driverId: 'd-1', driver: { userId: 'u-drv' } });
-  prisma.ride.update = async ({ data }) => calls.push(['ride', data.paymentStatus, data.paidVia]);
-  walletService.ensureWallet = async () => ({ id: 'w-drv' });
-  walletService.credit = async (walletId, amount, type) => calls.push(['credit', walletId, amount, type]);
   try {
-    assert.deepEqual(await ridePaymentService.handleQrCredited(event), { settled: true });
+    assert.deepEqual(await ridePaymentService.handleQrCredited(event), { settled: true, rideId: 'r-upi', rideNumber: 'PMU1' });
     assert.deepEqual(await ridePaymentService.handleQrCredited(event), { duplicate: true });
     assert.deepEqual(calls, [
-      ['credit', 'w-drv', 150, 'RIDE_CREDIT'],
       ['ride', 'PAID', 'UPI_QR'],
+      ['credit', 'w-drv', 150, 'RIDE_CREDIT'],
     ]);
   } finally {
-    Object.assign(prisma.payment, { findFirst: saved.pFind, updateMany: saved.pUpdateMany });
-    Object.assign(prisma.ride, { findUnique: saved.rFind, update: saved.rUpdate });
-    Object.assign(walletService, { ensureWallet: saved.ensure, credit: saved.credit });
+    prisma.payment.findFirst = saved.pFind;
+    prisma.$transaction = saved.tx;
+    Object.assign(walletService, { ensureWalletTx: saved.ensureTx, creditInTx: saved.creditInTx });
+    notificationService.notifyUser = saved.notify;
   }
 });
 

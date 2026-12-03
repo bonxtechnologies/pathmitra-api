@@ -23,7 +23,7 @@ test('settings links must be https or a site path', () => {
   assert.throws(() => validateSetting('brand', { facebookUrl: 'javascript:alert(1)' }), /https/);
   assert.throws(() => validateSetting('brand', { supportEmail: '<script>' }), /email/);
   assert.doesNotThrow(() => validateSetting('brand', { websiteUrl: 'https://pathmitra.in', supportPhone: '1800-111-222' }));
-  assert.throws(() => validateSetting('fees', { blob: 'x'.repeat(30000) }), /too large/);
+  assert.throws(() => validateSetting('fees', { blob: 'x'.repeat(50 * 1024) }), /too large/);
 });
 
 test('ride payloads never carry bank, KYC, push-token or email fields', () => {
