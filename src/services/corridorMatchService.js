@@ -136,6 +136,8 @@ function bestStretch(trip, from, to, radiusKm) {
   let best = null;
   for (const a of trip.stops) {
     if (a.departedAt) continue;
+    // Option A: RUNNING trips — board only while previous stop has not left
+    if (trip.status === 'RUNNING' && !routeTripService.canBookBoardStop(trip, a)) continue;
     const walkA = haversineKm(from.lat, from.lng, a.lat, a.lng);
     if (walkA > radiusKm) continue;
     for (const b of trip.stops) {
