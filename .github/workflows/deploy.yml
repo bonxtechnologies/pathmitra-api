@@ -1,78 +1,22 @@
 name: Deploy to EC2
 
-# Repository variables required:
-#   AWS_REGION            e.g. ap-south-1
-#   AWS_DEPLOY_ROLE_ARN   DeployRoleArn output of infra/api-stack.yaml
-#   ARTIFACT_BUCKET       ArtifactBucketName output
-#   ASG_NAMES             comma-separated AutoScalingGroupName,RealtimeGroupName,WorkerGroupName outputs
-#                         (ASG_NAME with one group still works for older stacks)
+# DISABLED — Path Mitra does not run on EC2 currently.
+# Demo/live API is Render: https://pathmitra-api.onrender.com
+# Manual-only so CI success no longer triggers a failing AWS deploy.
+# When/if AWS is stood up, restore workflow_run + real deploy steps and set:
+#   AWS_REGION, AWS_DEPLOY_ROLE_ARN, ARTIFACT_BUCKET, ASG_NAMES
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  id-token: write
-
-concurrency:
-  group: deploy-api
-  cancel-in-progress: false
 
 jobs:
   deploy:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
-    environment: production
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-
-      - name: Package release
-        id: pkg
+      - name: EC2 deploy not in use
         run: |
-          SHA=$(git rev-parse --short=12 HEAD)
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          tar --exclude=node_modules --exclude=.git --exclude=uploads --exclude='.env*' \
-              -czf "/tmp/$SHA.tgz" package.json package-lock.json ecosystem.config.js src prisma deploy scripts
-
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Upload artifact
-        run: |
-          aws s3 cp "/tmp/${{ steps.pkg.outputs.sha }}.tgz" "s3://${{ vars.ARTIFACT_BUCKET }}/releases/${{ steps.pkg.outputs.sha }}.tgz"
-          aws s3 cp "/tmp/${{ steps.pkg.outputs.sha }}.tgz" "s3://${{ vars.ARTIFACT_BUCKET }}/releases/latest.tgz"
-
-      - name: Roll out via SSM (one instance at a time, across api / realtime / worker groups)
-        env:
-          ASG_LIST: ${{ vars.ASG_NAMES || vars.ASG_NAME }}
-        run: |
-          set -euo pipefail
-          ASG_LIST=$(echo "$ASG_LIST" | tr -d ' ')
-          CMD_ID=$(aws ssm send-command \
-            --document-name AWS-RunShellScript \
-            --targets "Key=tag:aws:autoscaling:groupName,Values=${ASG_LIST}" \
-            --max-concurrency 1 --max-errors 0 \
-            --timeout-seconds 900 \
-            --comment "pathmitra-api ${{ steps.pkg.outputs.sha }}" \
-            --parameters 'commands=["set -e","aws s3 cp s3://${{ vars.ARTIFACT_BUCKET }}/releases/${{ steps.pkg.outputs.sha }}.tgz /tmp/pm-release.tgz --region ${{ vars.AWS_REGION }}","rm -rf /tmp/pm-release && mkdir -p /tmp/pm-release && tar -xzf /tmp/pm-release.tgz -C /tmp/pm-release deploy/ec2/deploy.sh","install -m 755 /tmp/pm-release/deploy/ec2/deploy.sh /usr/local/bin/pathmitra-deploy","/usr/local/bin/pathmitra-deploy ${{ steps.pkg.outputs.sha }}"]' \
-            --query Command.CommandId --output text)
-          echo "SSM command $CMD_ID"
-          for i in $(seq 1 90); do
-            STATUS=$(aws ssm list-commands --command-id "$CMD_ID" --query 'Commands[0].Status' --output text)
-            echo "status=$STATUS"
-            case "$STATUS" in
-              Success) exit 0 ;;
-              Failed|Cancelled|TimedOut) \
-                aws ssm list-command-invocations --command-id "$CMD_ID" --details \
-                  --query 'CommandInvocations[].{id:InstanceId,status:Status,out:CommandPlugins[0].Output}' ; exit 1 ;;
-            esac
-            sleep 10
-          done
-          exit 1
+          echo "No EC2 stack for Path Mitra right now."
+          echo "Hosting: https://pathmitra-api.onrender.com"
+          echo "This workflow is intentionally manual-only and does nothing."
