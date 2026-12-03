@@ -136,7 +136,7 @@ function bestStretch(trip, from, to, radiusKm) {
   let best = null;
   for (const a of trip.stops) {
     if (a.departedAt) continue;
-    // Option A: RUNNING trips — board only while previous stop has not left
+    // RUNNING: board while this stop has not been departed yet
     if (trip.status === 'RUNNING' && !routeTripService.canBookBoardStop(trip, a)) continue;
     const walkA = haversineKm(from.lat, from.lng, a.lat, a.lng);
     if (walkA > radiusKm) continue;
@@ -239,7 +239,11 @@ function publicTripCard(t, stretch, s, { reveal = false, rating = null, routeTri
       categorySlug: slug,
       model: reveal ? modelBits || (t.vehicle?.category?.name || 'Vehicle') : modelBits || (t.vehicle?.category?.name || 'Vehicle'),
       color: reveal ? t.vehicle?.color : null,
-      plateNumber: reveal ? t.vehicle?.plateNumber : null,
+      // Bus marketplace: show plate on details before book (phone still gated)
+      plateNumber:
+        reveal || String(slug).toLowerCase() === 'bus'
+          ? t.vehicle?.plateNumber || null
+          : null,
       isAc: t.vehicle?.isAc == null ? null : Boolean(t.vehicle.isAc),
       seatingType: t.vehicle?.seatingType || null,
       coachLabel: coachLabel(t.vehicle) || null,

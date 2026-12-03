@@ -32,6 +32,10 @@ FIREBASE_SERVICE_ACCOUNT_JSON=<paste pathmitra-firebase service-account JSON as 
 DISPATCH_INTERVAL_MS=2500
 DRIVER_PRESENCE_MS=30000
 DISPATCH_USE_GOOGLE_ROUTES=false
+
+# Server Maps key (Places + Geocoding + Routes). Without this, /api/routes/preview
+# returns haversine only (no road polyline) and map lines won't follow streets.
+GOOGLE_MAPS_API_KEY=<GCP server key — same as pathmitra-api/.env.dev>
 ```
 
 After first deploy: `npm run db:seed` via Render shell, or one-off job.

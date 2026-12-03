@@ -174,19 +174,41 @@ function resolveAccommodation(trip, raw, { allowStanding = true } = {}) {
   return acc;
 }
 
+/** Treat the bus as already at a mid stop (standing in front of passenger). */
+const AT_BOARD_STOP_KM = 0.25;
+
 /**
- * Option A (instant live join): book board stop B only while the previous stop
- * has not departed yet. No passenger distance/ETA math.
- * Bilaspur → Simga → Bhatapara: board Bhatapara while still at/before Simga;
- * once Simga is departed, Bhatapara is closed.
+ * Instant live join:
+ * - Origin (seq 0): open until that stop is departed.
+ * - Mid stops: open while the bus is still approaching; closed once it has
+ *   arrived / is standing at the stop (arrivedAt or fresh GPS within ~250 m).
+ * Earlier stops departing does NOT close later boarding.
  */
 function canBookBoardStop(trip, boardStop) {
-  if (!boardStop || boardStop.departedAt) return false;
-  if (String(trip?.status || '') !== 'RUNNING') return true;
-  if (boardStop.seq <= 0) return !boardStop.departedAt;
-  const prev = (trip.stops || []).find((s) => s.seq === boardStop.seq - 1);
-  if (!prev) return true;
-  return !prev.departedAt;
+  if (!boardStop) return false;
+  if (boardStop.departedAt) return false;
+
+  const midStop = Number(boardStop.seq) > 0;
+  if (midStop && boardStop.arrivedAt) return false;
+
+  if (midStop && String(trip?.status || '') === 'RUNNING') {
+    const gpsAge = trip.lastLocationAt
+      ? Date.now() - new Date(trip.lastLocationAt).getTime()
+      : Infinity;
+    const gpsFresh = gpsAge < 2 * 60 * 60_000;
+    if (
+      gpsFresh
+      && Number.isFinite(trip.currentLat)
+      && Number.isFinite(trip.currentLng)
+      && Number.isFinite(boardStop.lat)
+      && Number.isFinite(boardStop.lng)
+    ) {
+      const distKm = haversineKm(trip.currentLat, trip.currentLng, boardStop.lat, boardStop.lng);
+      if (distKm <= AT_BOARD_STOP_KM) return false;
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -1136,7 +1158,12 @@ async function book(user, tripId, body = {}) {
     if (!A || !B || toSeq <= fromSeq) throw bad('Choose where you board and where you get off');
     if (A.departedAt || stopEta(A, trip.delayMin).getTime() < Date.now() - 5 * 60000) throw bad('This trip has already left that stop', 409);
     if (!canBookBoardStop(trip, A)) {
-      throw bad('This bus has already left the previous stop — boarding here is closed', 409);
+      throw bad(
+        A.departedAt
+          ? 'This bus has already left this stop — boarding here is closed'
+          : 'This bus is already at this stop — new bookings are closed here',
+        409
+      );
     }
     if (kind === 'PARCEL' && !trip.acceptParcels) throw bad('This trip does not carry parcels');
     if (trip.womenOnly && user.customer?.gender !== 'FEMALE') {
@@ -1675,7 +1702,7 @@ async function searchNearNow(user, q = {}) {
     for (const stop of t.stops) {
       if (stop.departedAt) continue;
       if (stop.seq >= t.stops.length - 1) continue;
-      // Option A: RUNNING — close board once previous stop has left
+      // Close board only after this stop itself has been departed
       if (!canBookBoardStop(t, stop)) continue;
       const walk = haversineKm(lat, lng, stop.lat, stop.lng);
       if (walk > radius) continue;
@@ -1783,6 +1810,7 @@ async function searchNearNow(user, q = {}) {
         color: t.vehicle.color,
         category: t.vehicle.category?.name,
         categorySlug: t.vehicle.category?.slug,
+        plateNumber: bus ? t.vehicle.plateNumber || null : null,
         isAc: t.vehicle.isAc == null ? null : Boolean(t.vehicle.isAc),
         seatingType: t.vehicle.seatingType || null,
         operatorName,
@@ -1799,7 +1827,7 @@ async function searchNearNow(user, q = {}) {
 }
 
 /**
- * Instant bus map: boarding points with how many joinable trips still serve them (Option A).
+ * Instant bus map: boarding points with how many joinable trips still serve them.
  */
 async function liveBoardSummary(user, q = {}) {
   const categorySlug = String(q.categorySlug || 'bus').trim().toLowerCase() || 'bus';

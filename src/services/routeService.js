@@ -1,5 +1,5 @@
 /**
- * Route / road ETA — sparse Google Routes + Redis cache.
+ * Route / road ETA — Google Routes when keyed, else OSRM for road polylines, else haversine.
  */
 
 const config = require('../config');
@@ -21,6 +21,8 @@ async function roadEtaMinutes({
   toLng,
   rideType = 'CITY_RIDE',
   preferGoogle = false,
+  /** Passenger map needs a road polyline — refresh cache when missing */
+  needPolyline = false,
 }) {
   const straightKm = haversineKm(fromLat, fromLng, toLat, toLng);
   const key = cacheKey(fromLat, fromLng, toLat, toLng);
@@ -28,6 +30,7 @@ async function roadEtaMinutes({
   // Re-fetch when we want a map polyline but an older haversine entry has none
   const cacheOk =
     cached?.durationMin != null &&
+    !(needPolyline && !cached.polyline) &&
     !(preferGoogle && config.googleMapsApiKey && !cached.polyline);
   if (cacheOk) {
     return {
@@ -42,7 +45,7 @@ async function roadEtaMinutes({
   if (preferGoogle && config.googleMapsApiKey) {
     try {
       const google = await fetchGoogleRoute(fromLat, fromLng, toLat, toLng);
-      if (google) {
+      if (google?.polyline) {
         await cacheService.setRoute(key, { ...google, source: 'google' });
         return {
           etaMin: google.durationMin,
@@ -57,10 +60,29 @@ async function roadEtaMinutes({
     }
   }
 
+  // Dev / Render without Google key (or Google failed): still return road-following geometry
+  if (needPolyline || !cached?.polyline) {
+    try {
+      const osrm = await fetchOsrmRoute(fromLat, fromLng, toLat, toLng);
+      if (osrm?.polyline) {
+        await cacheService.setRoute(key, { ...osrm, source: 'osrm' });
+        return {
+          etaMin: osrm.durationMin,
+          distanceKm: osrm.distanceKm,
+          source: 'osrm',
+          straightKm,
+          polyline: osrm.polyline,
+        };
+      }
+    } catch (e) {
+      console.warn('[routeService] OSRM failed:', e.message);
+    }
+  }
+
   const etaMin = etaMinutesFromKm(straightKm, rideType, DEFAULT_ROAD_FACTOR);
   const distanceKm = Number((straightKm * DEFAULT_ROAD_FACTOR).toFixed(2));
   const approx = { durationMin: etaMin, distanceKm, polyline: null, source: 'haversine_road_factor' };
-  // Don't overwrite a Google cache entry that already has a polyline
+  // Don't overwrite a Google/OSRM cache entry that already has a polyline
   if (!cached?.polyline) await cacheService.setRoute(key, approx);
   return { etaMin, distanceKm, source: 'haversine_road_factor', straightKm, polyline: null };
 }
@@ -100,6 +122,27 @@ async function fetchGoogleRoute(fromLat, fromLng, toLat, toLng) {
   };
 }
 
+/** Public OSRM — road polyline when GOOGLE_MAPS_API_KEY is unset (e.g. Render demo). */
+async function fetchOsrmRoute(fromLat, fromLng, toLat, toLng) {
+  const url =
+    `https://router.project-osrm.org/route/v1/driving/` +
+    `${fromLng},${fromLat};${toLng},${toLat}` +
+    `?overview=full&geometries=polyline`;
+  const res = await breaker.fetch('osrm', url, { method: 'GET' }, 4000);
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`OSRM ${res.status}: ${text.slice(0, 160)}`);
+  }
+  const data = await res.json();
+  const route = data?.routes?.[0];
+  if (data?.code !== 'Ok' || !route?.geometry) return null;
+  return {
+    durationMin: Math.max(1, Math.round((route.duration || 0) / 60)),
+    distanceKm: Number(((route.distance || 0) / 1000).toFixed(2)),
+    polyline: route.geometry,
+  };
+}
+
 async function estimateTripRoute(pickup, drop, rideType = 'CITY_RIDE') {
   return roadEtaMinutes({
     fromLat: pickup.lat,
@@ -108,6 +151,7 @@ async function estimateTripRoute(pickup, drop, rideType = 'CITY_RIDE') {
     toLng: drop.lng,
     rideType,
     preferGoogle: Boolean(config.googleMapsApiKey),
+    needPolyline: true,
   });
 }
 

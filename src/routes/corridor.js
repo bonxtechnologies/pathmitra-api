@@ -56,7 +56,15 @@ router.post('/requests/:id/accept', partner, idempotency(false), wrap(async (req
 }));
 
 router.post('/requests/:id/reject', partner, wrap(async (req, res) => {
-  success(res, await corridorMatchService.respond(req.user, req.params.id, { accept: false, reason: req.body?.reason }), 'Request declined');
+  success(
+    res,
+    await corridorMatchService.respond(req.user, req.params.id, {
+      accept: false,
+      reason: req.body?.reason,
+      rejectCode: req.body?.rejectCode,
+    }),
+    'Request declined'
+  );
 }));
 
 router.post('/requests/:id/passenger-accept', passenger, idempotency(false), wrap(async (req, res) => {

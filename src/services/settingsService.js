@@ -32,6 +32,15 @@ const DEFAULTS = {
      * push-notify that passenger once on their phone.
      */
     approachNotifyKm: 3,
+    /**
+     * Bus “board soon” / near-now: only show live or imminent buses whose
+     * boarding-stop ETA is ≤ this many minutes (client: Ola-like city bus).
+     */
+    nearNowMaxMin: 30,
+    /** Standing (without seat) fare as a fraction of seated stretch fare — bus only */
+    standingFareFactor: 0.7,
+    /** Default max standing spots when partner publishes a bus (0 = off until set) */
+    maxStanding: 20,
     allowPrivateVehicles: true,
     /** Corridor match: partner ask fare ≤ system stretch × (1 + this) */
     maxAskMarkupPct: 0.1,

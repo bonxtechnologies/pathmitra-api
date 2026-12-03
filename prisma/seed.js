@@ -117,8 +117,11 @@ const pickupPoints = [
   { name: 'Rama Magneto Mall', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.0734, lng: 82.1568 },
   { name: 'Torwa Chowk', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.0558, lng: 82.1752 },
   { name: 'Nehru Chowk', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.0815, lng: 82.1458 },
+  { name: 'Maharana Pratap Chowk', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.077, lng: 82.152 },
+  { name: 'Mandir Chowk', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.084, lng: 82.139 },
   { name: 'Bhatapara Bus Stand', city: 'Bhatapara', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.7357, lng: 81.9466 },
   { name: 'Simga Chowk', city: 'Simga', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.629, lng: 81.697 },
+  { name: 'Baloda Bazar Bus Stand', city: 'Baloda Bazar', state: 'Chhattisgarh', corridor: 'Bilaspur–Baloda–Raipur', lat: 21.657, lng: 82.161 },
   { name: 'Raipur Pandri Bus Stand', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2465, lng: 81.661 },
   { name: 'Raipur Railway Station', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.258, lng: 81.629 },
   { name: 'Telibandha', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2418, lng: 81.6542 },
@@ -1379,6 +1382,31 @@ async function seedFixtures(catsBySlug) {
   const SCHEDULE_SEED_DAYS = 14;
   const scheduleDayOffsets = Array.from({ length: SCHEDULE_SEED_DAYS }, (_, i) => i);
 
+  /** Drop previous RTS* / RTSEED* trips so re-seed always gets fresh today/future times */
+  async function wipeSeedScheduleTrips() {
+    const trips = await prisma.routeTrip.findMany({
+      where: {
+        OR: [
+          { tripNumber: { startsWith: 'RTS' } },
+          { tripNumber: { startsWith: 'RTSEED' } },
+        ],
+      },
+      select: { id: true, tripNumber: true },
+    });
+    if (!trips.length) {
+      console.log('Schedule seed wipe: no prior RTS/RTSEED trips');
+      return;
+    }
+    const ids = trips.map((t) => t.id);
+    await prisma.corridorRequest.deleteMany({ where: { tripId: { in: ids } } });
+    await prisma.routeBooking.deleteMany({ where: { tripId: { in: ids } } });
+    await prisma.routeTripStop.deleteMany({ where: { tripId: { in: ids } } });
+    await prisma.routeTrip.deleteMany({ where: { id: { in: ids } } });
+    console.log(`Schedule seed wipe: removed ${ids.length} old trips`);
+  }
+
+  await wipeSeedScheduleTrips();
+
   if (telibandha && sarsiwa && busCat && carCat) {
     const muskan = await ensurePartnerVehicle({
       phone: '9811122890',
@@ -1690,6 +1718,9 @@ async function seedFixtures(catsBySlug) {
       telibandha;
     const bhataparaPt = allPoints.find((p) => /bhatapara/i.test(p.name)) || null;
     const simgaPt = allPoints.find((p) => /simga/i.test(p.name)) || null;
+    const balodaPt = allPoints.find((p) => /baloda/i.test(p.name)) || null;
+    const nehruPt = allPoints.find((p) => /nehru/i.test(p.name)) || null;
+    const raipurRailPt = allPoints.find((p) => /raipur railway/i.test(p.name)) || raipurPt;
 
     /** Bilaspur → Bhatapara → Simga → Raipur (mid-corridor board e.g. Simga → Raipur) */
     function buildBrStops(duration, fare, { live = false } = {}) {
@@ -1699,6 +1730,23 @@ async function seedFixtures(catsBySlug) {
         n === 4 ? [0, 0.38, 0.62, 1] : n === 3 ? [0, 0.5, 1] : [0, 1];
       const fareF =
         n === 4 ? [0, 0.4, 0.65, 1] : n === 3 ? [0, 0.55, 1] : [0, 1];
+      return chain.map((point, i) => ({
+        seq: i,
+        point,
+        offsetMin: Math.round(duration * timeF[i]),
+        fareFromStart: Math.round(fare * fareF[i]),
+        ...(live ? { departedAt: null } : {}),
+      }));
+    }
+
+    /** Alternate corridor: Nehru Chowk / Bilaspur → Baloda Bazar → Raipur Railway */
+    function buildBalodaStops(duration, fare, { live = false } = {}) {
+      const start = nehruPt || bilaspurPt;
+      const end = raipurRailPt || raipurPt;
+      const chain = [start, balodaPt, end].filter(Boolean);
+      const n = chain.length;
+      const timeF = n === 3 ? [0, 0.48, 1] : [0, 1];
+      const fareF = n === 3 ? [0, 0.5, 1] : [0, 1];
       return chain.map((point, i) => ({
         seq: i,
         point,
@@ -1774,8 +1822,43 @@ async function seedFixtures(catsBySlug) {
         `Schedule marketplace seed: Bilaspur → Raipur bus/car/auto via Bhatapara/Simga (${SCHEDULE_SEED_DAYS} days)`
       );
 
-      // Live / RUNNING shared trips on Bilaspur → Raipur (GPS + seats left).
-      // Stops stay boardable (incl. Simga) so mid-corridor search can join.
+      // Alternate path: Bilaspur (Nehru) → Baloda Bazar → Raipur (so Instant Bus can compare vias)
+      if (balodaPt && (nehruPt || bilaspurPt) && (raipurRailPt || raipurPt)) {
+        const balodaDepartures = [
+          { partner: muskan, hour: 8, min: 0, fare: 290, duration: 160, code: 'RTSBB-BUS-MSK-M' },
+          { partner: muskan, hour: 16, min: 30, fare: 305, duration: 165, code: 'RTSBB-BUS-MSK-E' },
+          { partner: rajdhani, hour: 10, min: 0, fare: 330, duration: 155, code: 'RTSBB-BUS-RJD-M' },
+          { partner: shivani, hour: 14, min: 15, fare: 255, duration: 175, code: 'RTSBB-BUS-SHV-A' },
+        ];
+        for (const dayOffset of scheduleDayOffsets) {
+          for (const d of balodaDepartures) {
+            const departAt = new Date(day0.getTime() + dayOffset * 86400000);
+            departAt.setHours(d.hour, d.min, 0, 0);
+            if (dayOffset === 0 && departAt.getTime() < Date.now() + 20 * 60000) {
+              departAt.setTime(Date.now() + (80 + d.min) * 60000);
+            }
+            const stops = buildBalodaStops(d.duration, d.fare);
+            await ensureScheduleTrip({
+              code: `${d.code}-D${dayOffset}`,
+              driverId: d.partner.driver.id,
+              vehicleId: d.partner.vehicle.id,
+              seatsTotal: d.partner.seatsHint,
+              standingTotal: d.code.includes('BUS-MSK') ? 8 : 0,
+              departAt,
+              fromCity: (nehruPt || bilaspurPt).city,
+              toCity: (raipurRailPt || raipurPt).city,
+              stops,
+            });
+          }
+        }
+        console.log(
+          `Schedule marketplace seed: Bilaspur → Raipur via Baloda Bazar (${SCHEDULE_SEED_DAYS} days)`
+        );
+      }
+
+      // Live / RUNNING on Bilaspur → Bhatapara → Simga → Raipur (fresh GPS).
+      // progress ~0.08 near origin; ~0.22 approaching Bhatapara (joinable mid-stop);
+      // ~0.45 past Bhatapara toward Simga; higher = further down corridor.
       const nowBr = new Date();
       const brLiveDefs = [
         {
@@ -1794,7 +1877,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 340,
           duration: 148,
-          progress: 0.35,
+          progress: 0.22,
         },
         {
           code: 'RTSBRLIVE-BUS-SHV',
@@ -1803,7 +1886,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 260,
           duration: 165,
-          progress: 0.55,
+          progress: 0.45,
         },
         {
           code: 'RTSBRLIVE-CAR-AC',
@@ -1812,7 +1895,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 1950,
           duration: 135,
-          progress: 0.2,
+          progress: 0.18,
         },
         {
           code: 'RTSBRLIVE-CAR-XL',
@@ -1821,7 +1904,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 2350,
           duration: 140,
-          progress: 0.48,
+          progress: 0.4,
         },
         {
           code: 'RTSBRLIVE-AUTO',
@@ -1830,7 +1913,7 @@ async function seedFixtures(catsBySlug) {
           standingTotal: 0,
           fare: 480,
           duration: 165,
-          progress: 0.15,
+          progress: 0.12,
         },
       ];
 
@@ -1838,11 +1921,16 @@ async function seedFixtures(catsBySlug) {
         const departAt = new Date(nowBr.getTime() - Math.round(d.duration * d.progress) * 60000);
         const startedAt = departAt;
         const stops = buildBrStops(d.duration, d.fare, { live: true });
-        // Mark stops behind the vehicle as departed so board is at/after current progress
+        // Stops behind the pin: arrived + departed (closed). Current/future stays open.
         const passed = d.progress * (stops.length - 1);
         for (const s of stops) {
-          if (s.seq < stops.length - 1 && s.seq < passed - 0.2) {
-            s.departedAt = new Date(departAt.getTime() + s.offsetMin * 60000);
+          if (s.seq < stops.length - 1 && s.seq < passed - 0.15) {
+            const at = new Date(departAt.getTime() + s.offsetMin * 60000);
+            s.arrivedAt = at;
+            s.departedAt = new Date(at.getTime() + 3 * 60000);
+          } else if (s.seq === 0) {
+            // Trip started — standing at origin until departed
+            s.arrivedAt = startedAt;
           }
         }
         const pin = pinAlongBrStops(stops, d.progress);
@@ -1864,6 +1952,67 @@ async function seedFixtures(catsBySlug) {
         });
       }
       console.log('Live shared-seat seed: RUNNING bus/car/auto with GPS on Bilaspur → Raipur (via Simga)');
+
+      if (balodaPt && (nehruPt || bilaspurPt) && (raipurRailPt || raipurPt)) {
+        const balodaLive = [
+          {
+            code: 'RTSBBLIVE-BUS-MSK',
+            partner: muskan,
+            seatsTotal: 48,
+            standingTotal: 8,
+            fare: 305,
+            duration: 165,
+            progress: 0.12,
+          },
+          {
+            code: 'RTSBBLIVE-BUS-RJD',
+            partner: rajdhani,
+            seatsTotal: 40,
+            standingTotal: 0,
+            fare: 330,
+            duration: 155,
+            progress: 0.4,
+          },
+        ];
+        for (const d of balodaLive) {
+          const departAt = new Date(nowBr.getTime() - Math.round(d.duration * d.progress) * 60000);
+          const stops = buildBalodaStops(d.duration, d.fare, { live: true });
+          const passed = d.progress * (stops.length - 1);
+          for (const s of stops) {
+            if (s.seq < stops.length - 1 && s.seq < passed - 0.15) {
+              const at = new Date(departAt.getTime() + s.offsetMin * 60000);
+              s.arrivedAt = at;
+              s.departedAt = new Date(at.getTime() + 3 * 60000);
+            } else if (s.seq === 0) {
+              s.arrivedAt = departAt;
+            }
+          }
+          const pts = stops.map((s) => s.point);
+          let pin = { lat: pts[0].lat, lng: pts[0].lng };
+          if (pts.length >= 2) {
+            const x = Math.min(0.95, Math.max(0.03, d.progress)) * (pts.length - 1);
+            const i = Math.min(pts.length - 2, Math.floor(x));
+            pin = lerpCoord(pts[i], pts[i + 1], x - i);
+          }
+          await ensureScheduleTrip({
+            code: d.code,
+            driverId: d.partner.driver.id,
+            vehicleId: d.partner.vehicle.id,
+            seatsTotal: d.seatsTotal,
+            standingTotal: d.standingTotal,
+            departAt,
+            fromCity: (nehruPt || bilaspurPt).city,
+            toCity: (raipurRailPt || raipurPt).city,
+            stops,
+            status: 'RUNNING',
+            currentLat: pin.lat,
+            currentLng: pin.lng,
+            lastLocationAt: nowBr,
+            startedAt: departAt,
+          });
+        }
+        console.log('Live shared-seat seed: RUNNING buses on Bilaspur → Raipur via Baloda Bazar');
+      }
     }
   }
 

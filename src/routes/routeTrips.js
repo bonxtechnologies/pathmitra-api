@@ -45,7 +45,7 @@ router.get('/near-now', passenger, wrap(async (req, res) => {
   success(res, await routeTripService.searchNearNow(req.user, req.query));
 }));
 
-/** Instant bus map: boarding points + joinable trip counts (Option A) */
+/** Instant bus map: boarding points + joinable trip counts */
 router.get('/live-board-summary', passenger, wrap(async (req, res) => {
   success(res, await routeTripService.liveBoardSummary(req.user, req.query));
 }));

@@ -108,14 +108,30 @@ function componentName(components, types) {
 }
 
 function readablePlaceName(components, formattedAddress) {
-  return (
-    componentName(components, ['premise', 'point_of_interest', 'establishment', 'subpremise']) ||
-    componentName(components, ['route', 'street_address']) ||
-    componentName(components, ['neighborhood', 'sublocality', 'sublocality_level_1', 'sublocality_level_2']) ||
-    componentName(components, ['locality', 'administrative_area_level_3']) ||
-    stripPlusCode(formattedAddress).split(',')[0]?.trim() ||
-    'Pinned location'
-  );
+  const premise = componentName(components, [
+    'premise',
+    'point_of_interest',
+    'establishment',
+    'subpremise',
+  ]);
+  const street = componentName(components, ['route', 'street_address']);
+  const neighborhood = componentName(components, [
+    'neighborhood',
+    'sublocality',
+    'sublocality_level_1',
+    'sublocality_level_2',
+  ]);
+  const locality = componentName(components, ['locality', 'administrative_area_level_3']);
+
+  // Prefer street/colony detail — never stop at city alone when more is available
+  const head = premise || street;
+  if (head && neighborhood && neighborhood.toLowerCase() !== head.toLowerCase()) {
+    return `${head}, ${neighborhood}`;
+  }
+  if (head) return head;
+  if (neighborhood) return neighborhood;
+  if (locality) return locality;
+  return stripPlusCode(formattedAddress).split(',')[0]?.trim() || 'Pinned location';
 }
 
 function pickGeocodeResult(results) {
@@ -184,14 +200,16 @@ function reverseDemo(lat, lng) {
       source: 'demo',
     };
   }
+  const city = best.city || null;
+  const nearLabel = city ? `Near ${city}` : `Near ${best.name}`;
   return {
-    name: 'Pinned location',
-    address: `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`,
+    name: nearLabel,
+    address: city ? `${best.name}, ${city}` : best.address || nearLabel,
     lat: Number(lat),
     lng: Number(lng),
-    city: best.city,
+    city,
     placeId: null,
-    source: 'coords',
+    source: 'approx',
   };
 }
 
@@ -323,8 +341,8 @@ async function googlePlaceDetails(placeId, { sessionToken } = {}) {
 async function googleReverse(lat, lng) {
   const key = config.googleMapsApiKey;
   if (!key) return null;
-  // v3: skip Plus Code titles like "4425+696"
-  const cacheKey = `places:rev:v3:${Number(lat).toFixed(4)}:${Number(lng).toFixed(4)}`;
+  // v4: street + neighborhood names (not city-only)
+  const cacheKey = `places:rev:v4:${Number(lat).toFixed(4)}:${Number(lng).toFixed(4)}`;
   const cached = await redis.getJson(cacheKey);
   if (cached) return cached;
 
