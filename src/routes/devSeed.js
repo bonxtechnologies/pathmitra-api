@@ -16,7 +16,7 @@ router.post('/seed', (req, res) => {
     return res.status(404).json({ success: false, message: 'Not found' });
   }
   const token = req.get('x-dev-seed-token') || '';
-  if (!token || token !== config.jwtSecret) {
+  if (!token || token !== config.jwt.secret) {
     return res.status(401).json({ success: false, message: 'Unauthorized' });
   }
   if (running) {
