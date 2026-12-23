@@ -1,8 +1,10 @@
 const { Server } = require('socket.io');
 const prisma = require('../config/db');
+const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
 const { verifyToken } = require('../utils/jwt');
 const locationService = require('../services/locationService');
 const locationStore = require('../services/locationStore');
+const partnerPresence = require('../services/partnerPresence');
 const cacheService = require('../services/cacheService');
 const authCache = require('../services/authCache');
 const deviceSessionService = require('../services/deviceSessionService');
@@ -20,7 +22,7 @@ async function setupWebsocket(httpServer, app) {
     pingTimeout: 20000,
     // Small JSON frames: compression costs more CPU than it saves at tens of thousands of sockets
     perMessageDeflate: false,
-    maxHttpBufferSize: 100 * 1024,
+    maxHttpBufferSize: 256 * 1024,
   });
 
   // Multi-instance fan-out when Redis is available
@@ -39,6 +41,7 @@ async function setupWebsocket(httpServer, app) {
   const userSockets = new Map();
   app.set('io', io);
   app.set('userSockets', userSockets);
+  partnerPresence.bindIo(io);
 
   io.use(async (socket, next) => {
     try {
@@ -76,12 +79,7 @@ async function setupWebsocket(httpServer, app) {
       try {
         const ride = await prisma.ride.findUnique({
           where: { id: String(rideId) },
-          include: {
-            customer: { select: { id: true, userId: true } },
-            driver: { select: { id: true, userId: true, city: true, user: { select: { id: true, name: true, phone: true, avatarUrl: true } } } },
-            vehicle: { include: { category: true } },
-            category: true,
-          },
+          include: RIDE_PUBLIC_INCLUDE,
         });
         if (!ride) return;
         const customerUserId = ride.customer?.userId;
@@ -95,9 +93,54 @@ async function setupWebsocket(httpServer, app) {
         // Snapshot so late subscribers (passenger opened ActiveRide after auto-dispatch) catch ASSIGNED
         socket.emit('ride:updated', ride);
         const last = await locationStore.getRideLocation(rideId);
-        if (last) socket.emit('ride:location', last);
+        if (last) {
+          socket.emit('ride:location', {
+            ...last,
+            polyline: last.polyline || last.legPolyline || null,
+          });
+        }
       } catch {
         /* ignore */
+      }
+    });
+
+    /** Expo Go / fallback in-app call audio — relay PCM chunks to the other party */
+    socket.on('call:audio', async (payload) => {
+      try {
+        const callId = String(payload?.callId || '');
+        const chunk = payload?.chunk;
+        if (!callId || typeof chunk !== 'string' || chunk.length < 8 || chunk.length > 120000) return;
+        const callService = require('../services/callService');
+        const peerId = await callService.relayPeer(socket.userId, callId);
+        if (!peerId) return;
+        io.to(`user:${peerId}`).emit('call:audio', {
+          callId,
+          seq: payload.seq || 0,
+          sampleRate: Number(payload.sampleRate) || 16000,
+          channels: Number(payload.channels) || 1,
+          chunk,
+        });
+      } catch {
+        /* drop bad call audio frames */
+      }
+    });
+
+    /** In-ride chat: client can also post over the socket (same auth as HTTP) */
+    socket.on('ride:chat:send', async (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      try {
+        const rideId = String(payload?.rideId || '');
+        if (!rideId) return reply({ ok: false, message: 'rideId required' });
+        const user = await authCache.getUser(socket.userId);
+        if (!user?.isActive) return reply({ ok: false, message: 'Unauthorized' });
+        const rideChatService = require('../services/rideChatService');
+        const msg = await rideChatService.send(user, rideId, {
+          text: payload?.text,
+          imageUrl: payload?.imageUrl,
+        }, io);
+        reply({ ok: true, message: msg });
+      } catch (e) {
+        reply({ ok: false, message: e.message || 'Send failed' });
       }
     });
 
@@ -135,9 +178,71 @@ async function setupWebsocket(httpServer, app) {
           select: { isOnline: true, kycStatus: true },
         });
         if (driver?.isOnline && driver.kycStatus === 'APPROVED') socket.join('drivers:online');
+        else socket.leave('drivers:online');
       } catch {
         /* ignore */
       }
+    });
+
+    /**
+     * Passenger (or any signed-in client) joins H3 geo rooms around lat/lng.
+     * Server computes cells — clients never need h3-js. Cap ring to keep fan-out small.
+     */
+    socket.on('geo:subscribe', (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      try {
+        const lat = Number(payload?.lat);
+        const lng = Number(payload?.lng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+          return reply({ ok: false, message: 'lat and lng required' });
+        }
+        const cells = partnerPresence.subscribeCells(lat, lng, payload?.ring);
+        const prev = socket.data.geoCells || [];
+        for (const c of prev) {
+          if (!cells.includes(c)) socket.leave(partnerPresence.geoRoom(c));
+        }
+        for (const c of cells) socket.join(partnerPresence.geoRoom(c));
+        socket.data.geoCells = cells;
+        reply({ ok: true, cells: cells.length, ring: partnerPresence.clampRing(payload?.ring) });
+      } catch (e) {
+        reply({ ok: false, message: e.message || 'subscribe failed' });
+      }
+    });
+
+    socket.on('geo:unsubscribe', (_payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      const prev = socket.data.geoCells || [];
+      for (const c of prev) socket.leave(partnerPresence.geoRoom(c));
+      socket.data.geoCells = [];
+      reply({ ok: true });
+    });
+
+    /**
+     * Home chip: join city room for online/offline count deltas (not GPS).
+     */
+    socket.on('geo:city:subscribe', (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      try {
+        const room = partnerPresence.cityRoom(payload?.city);
+        if (!room) return reply({ ok: false, message: 'city required' });
+        if (socket.data.cityRoom && socket.data.cityRoom !== room) {
+          socket.leave(socket.data.cityRoom);
+        }
+        socket.join(room);
+        socket.data.cityRoom = room;
+        reply({ ok: true, city: partnerPresence.normCity(payload.city) });
+      } catch (e) {
+        reply({ ok: false, message: e.message || 'subscribe failed' });
+      }
+    });
+
+    socket.on('geo:city:unsubscribe', (_payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      if (socket.data.cityRoom) {
+        socket.leave(socket.data.cityRoom);
+        socket.data.cityRoom = null;
+      }
+      reply({ ok: true });
     });
 
     /**
@@ -171,6 +276,13 @@ async function setupWebsocket(httpServer, app) {
 
     socket.on('disconnect', () => {
       if (userSockets.get(socket.userId) === socket) userSockets.delete(socket.userId);
+      const prev = socket.data.geoCells || [];
+      for (const c of prev) socket.leave(partnerPresence.geoRoom(c));
+      socket.data.geoCells = [];
+      if (socket.data.cityRoom) {
+        socket.leave(socket.data.cityRoom);
+        socket.data.cityRoom = null;
+      }
     });
   });
 

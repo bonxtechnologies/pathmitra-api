@@ -48,7 +48,14 @@ async function createWithdrawal(driver, { amount, upiId, bankAccountId }) {
 
     const wallet = await walletService.ensureWalletTx(tx, driver.userId);
     const lockedRow = await walletService.lockWallet(tx, wallet.id);
-    if (Number(lockedRow.balance) < value) throw bad('Insufficient balance');
+    const withdrawable = walletService.withdrawableOf(lockedRow);
+    if (withdrawable < value) {
+      throw bad(
+        withdrawable <= 0
+          ? 'No withdrawable balance (ride credits stay in-app)'
+          : `Only ₹${withdrawable} is withdrawable (ride credits stay in-app)`
+      );
+    }
 
     const row = await tx.withdrawalRequest.create({
       data: {
@@ -61,6 +68,7 @@ async function createWithdrawal(driver, { amount, upiId, bankAccountId }) {
       },
     });
 
+    // Withdrawals must never spend rideOnlyBalance (debitInTx only spends it on RIDE_DEBIT)
     await walletService.debitInTx(tx, wallet.id, value, 'WITHDRAWAL', null, 'Withdrawal requested', null, {
       reference: row.id,
       driverId: driver.id,
@@ -68,7 +76,32 @@ async function createWithdrawal(driver, { amount, upiId, bankAccountId }) {
     });
     return row;
   });
-  return { ...request, bankAccountNo: maskAccount(request.bankAccountNo) };
+  return presentForDriver(request);
+}
+
+function iso(d) {
+  if (!d) return null;
+  const x = d instanceof Date ? d : new Date(d);
+  return Number.isNaN(x.getTime()) ? null : x.toISOString();
+}
+
+function presentForDriver(r) {
+  const rawNo = r.bankAccountNo;
+  const digits = String(rawNo || '').replace(/\D/g, '');
+  return {
+    id: r.id,
+    amount: r.amount,
+    status: r.status,
+    bankAccountName: r.bankAccountName,
+    bankAccountNo: maskAccount(rawNo),
+    bankLast4: digits ? digits.slice(-4) : null,
+    bankIfsc: r.bankIfsc,
+    upiId: r.upiId,
+    payoutRef: r.payoutRef,
+    adminNotes: r.adminNotes || null,
+    createdAt: iso(r.createdAt),
+    processedAt: iso(r.processedAt),
+  };
 }
 
 async function listForDriver(driverId) {
@@ -77,10 +110,12 @@ async function listForDriver(driverId) {
     orderBy: { createdAt: 'desc' },
     take: 50,
   });
-  return rows.map((r) => ({ ...r, bankAccountNo: maskAccount(r.bankAccountNo) }));
+  return rows.map(presentForDriver);
 }
 
 async function listForAdmin({ status } = {}) {
+  // Full account numbers stay here — payouts.view/approve need them to transfer.
+  // Nested withdrawals on /drivers/:id are masked via adminDriver.
   return prisma.withdrawalRequest.findMany({
     where: status ? { status } : {},
     include: { driver: { include: { user: { select: { id: true, name: true, phone: true } } } } },

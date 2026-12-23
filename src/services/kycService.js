@@ -12,9 +12,36 @@ function assertOwnedFile(driverId, fileUrl) {
   }
 }
 
+function backRefFromRemarks(remarks) {
+  const part = String(remarks || '')
+    .split(';')
+    .map((p) => p.trim())
+    .find((p) => p.startsWith('BACK|'));
+  return part ? part.slice('BACK|'.length).trim() : null;
+}
+
+/** Extra vehicle photos: remarks PHOTOS|ref1,ref2,… (fileUrl is the primary / first). */
+function photoRefsFromRemarks(remarks) {
+  const part = String(remarks || '')
+    .split(';')
+    .map((p) => p.trim())
+    .find((p) => p.startsWith('PHOTOS|'));
+  if (!part) return [];
+  return part
+    .slice('PHOTOS|'.length)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 /** trusted = written by the DigiLocker confirm route after server-side verification */
 async function upsertDoc(driverId, docType, fileUrl, expiryDate, remarks, { trusted = false } = {}) {
   assertOwnedFile(driverId, fileUrl);
+  const backRef = backRefFromRemarks(remarks);
+  if (backRef) assertOwnedFile(driverId, backRef);
+  for (const ref of photoRefsFromRemarks(remarks)) {
+    if (ref !== fileUrl) assertOwnedFile(driverId, ref);
+  }
   const existing = await prisma.kycDocument.findFirst({
     where: { driverId, docType },
     orderBy: { createdAt: 'desc' },
@@ -93,22 +120,54 @@ async function submitKyc(driverId, payload) {
   });
 }
 
+const REUPLOAD_DOC_LABELS = {
+  AADHAAR: 'Aadhaar',
+  PAN: 'PAN card',
+  DRIVING_LICENCE: 'Driving licence',
+  RC: 'Vehicle RC',
+  INSURANCE: 'Insurance',
+  VEHICLE_PHOTO: 'Vehicle photo',
+  SELFIE: 'Selfie',
+};
+
+function normalizeReuploadDocs(docTypes) {
+  const allowed = new Set(Object.keys(REUPLOAD_DOC_LABELS));
+  const list = Array.isArray(docTypes) ? docTypes : [];
+  return [...new Set(list.map((d) => String(d || '').toUpperCase()).filter((d) => allowed.has(d)))];
+}
+
+function buildReuploadRemarks(notes, docTypes) {
+  const labels = docTypes.map((d) => REUPLOAD_DOC_LABELS[d]).filter(Boolean);
+  const list = labels.length ? `Please re-upload: ${labels.join(', ')}.` : '';
+  const extra = String(notes || '').trim();
+  return [list, extra].filter(Boolean).join(' ') || null;
+}
+
 /** actor: Express req of the reviewing admin (or { userId, role }) */
-async function reviewKyc(driverId, { status, remarks }, actor) {
+async function reviewKyc(driverId, { status, remarks, docTypes }, actor) {
   const allowed = ['APPROVED', 'REJECTED', 'REUPLOAD_REQUIRED', 'UNDER_REVIEW'];
   if (!allowed.includes(status)) {
     throw Object.assign(new Error('Invalid KYC status'), { status: 400 });
   }
+
+  const reuploadDocs = status === 'REUPLOAD_REQUIRED' ? normalizeReuploadDocs(docTypes) : [];
+  if (status === 'REUPLOAD_REQUIRED' && !reuploadDocs.length) {
+    throw Object.assign(new Error('Select at least one document to re-upload'), { status: 400 });
+  }
+
   const before = await prisma.driver.findUnique({
     where: { id: driverId },
     select: { kycStatus: true, kycRemarks: true, kycSubmittedAt: true },
   });
   if (!before) throw Object.assign(new Error('Driver not found'), { status: 404 });
 
+  const finalRemarks =
+    status === 'REUPLOAD_REQUIRED' ? buildReuploadRemarks(remarks, reuploadDocs) : remarks || null;
+
   const revoked = status !== 'APPROVED';
   const driver = await prisma.driver.update({
     where: { id: driverId },
-    data: { kycStatus: status, kycRemarks: remarks, ...(revoked && { isOnline: false }) },
+    data: { kycStatus: status, kycRemarks: finalRemarks, ...(revoked && { isOnline: false }) },
     include: {
       kycDocuments: true,
       user: true,
@@ -116,11 +175,28 @@ async function reviewKyc(driverId, { status, remarks }, actor) {
     },
   });
 
-  await prisma.kycDocument.updateMany({
-    where: { driverId },
-    data: { status, remarks },
-  });
-  if (revoked) await require('./locationStore').removePartner(driverId).catch(() => {});
+  // Never overwrite document remarks (they hold BACK|/PHOTOS| storage refs)
+  if (status === 'REUPLOAD_REQUIRED') {
+    await prisma.kycDocument.updateMany({
+      where: { driverId, docType: { in: reuploadDocs } },
+      data: { status: 'REUPLOAD_REQUIRED' },
+    });
+    await prisma.kycDocument.updateMany({
+      where: { driverId, docType: { notIn: reuploadDocs } },
+      data: { status: 'APPROVED' },
+    });
+  } else {
+    await prisma.kycDocument.updateMany({
+      where: { driverId },
+      data: { status },
+    });
+  }
+  if (revoked) {
+    const prev = await require('./locationStore').removePartner(driverId).catch(() => null);
+    const presence = require('./partnerPresence');
+    presence.broadcastDown(prev);
+    presence.broadcastCityDelta(prev || { driverId, city: driver.city }, 'down');
+  }
   await require('./authCache').forgetUser(driver.userId);
 
   const turnaroundMin = before.kycSubmittedAt
@@ -131,28 +207,60 @@ async function reviewKyc(driverId, { status, remarks }, actor) {
     entity: 'Driver',
     entityId: driverId,
     before: { kycStatus: before.kycStatus, kycRemarks: before.kycRemarks },
-    after: { kycStatus: status, kycRemarks: remarks || null },
-    meta: { turnaroundMin },
-    reason: remarks,
+    after: { kycStatus: status, kycRemarks: finalRemarks },
+    meta: { turnaroundMin, ...(reuploadDocs.length ? { docTypes: reuploadDocs } : {}) },
+    reason: finalRemarks,
   });
 
   const notificationService = require('./notificationService');
   const copy = {
     APPROVED: ['KYC approved', 'You can now go online and accept rides.'],
-    REJECTED: ['KYC rejected', remarks || 'Please contact support for details.'],
-    REUPLOAD_REQUIRED: ['Re-upload required', remarks || 'Some documents need to be uploaded again.'],
+    REJECTED: ['KYC rejected', finalRemarks || 'Please contact support for details.'],
+    REUPLOAD_REQUIRED: [
+      'Re-upload required',
+      finalRemarks || 'Some documents need to be uploaded again.',
+    ],
   }[status];
   if (copy) {
-    notificationService.notifyUser(driver.userId, copy[0], copy[1], { type: 'KYC', status }).catch(() => {});
+    notificationService
+      .notifyUser(
+        driver.userId,
+        copy[0],
+        copy[1],
+        {
+          type: 'KYC',
+          status,
+          audience: 'PARTNER',
+          ...(reuploadDocs.length ? { docTypes: reuploadDocs.join(',') } : {}),
+        },
+        { channelId: 'default' }
+      )
+      .catch((e) => console.warn('[kyc] notify failed', e?.message || e));
   }
 
   return driver;
 }
 
-/** Attach short-lived signed view URLs for admin review */
+/** Attach short-lived signed view URLs for front + optional BACK|… / PHOTOS|… in remarks */
 async function withViewUrls(docs) {
   return Promise.all(
-    (docs || []).map(async (d) => ({ ...d, viewUrl: await storage.signViewUrl(d.fileUrl).catch(() => null) }))
+    (docs || []).map(async (d) => {
+      const viewUrl = await storage.signViewUrl(d.fileUrl).catch(() => null);
+      const backRef = backRefFromRemarks(d.remarks);
+      const backViewUrl = backRef
+        ? await storage.signViewUrl(backRef).catch(() => null)
+        : null;
+      const photoRefs = photoRefsFromRemarks(d.remarks);
+      let photoViewUrls = null;
+      if (photoRefs.length) {
+        photoViewUrls = await Promise.all(
+          photoRefs.map((ref) => storage.signViewUrl(ref).catch(() => null))
+        );
+      } else if (viewUrl) {
+        photoViewUrls = [viewUrl];
+      }
+      return { ...d, viewUrl, backViewUrl, photoViewUrls };
+    })
   );
 }
 

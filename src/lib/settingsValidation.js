@@ -56,6 +56,42 @@ function validateSetting(key, value) {
     }
   }
 
+  if (key === 'partnerRewards' && value && typeof value === 'object') {
+    if (value.offers && (!Array.isArray(value.offers) || value.offers.length > 10)) {
+      throw bad('Partner rewards must be a list of at most 10 offers');
+    }
+    for (const o of value.offers || []) {
+      if (!o || typeof o !== 'object') throw bad('Each partner reward needs an id and copy');
+      if (String(o.id || '').length > 40) throw bad('Reward id is too long');
+      if (String(o.cardTitle || '').length > 80) throw bad('Reward card title is too long');
+      if (String(o.agreeTerms || '').length > 220) throw bad('Reward agree text is too long');
+      if (o.termsUrl && !isSafeLink(o.termsUrl)) throw bad('Reward terms URL must start with https:// or /');
+      if (o.benefits && (!Array.isArray(o.benefits) || o.benefits.length > 5)) {
+        throw bad('Each reward can have at most 5 benefits');
+      }
+    }
+  }
+
+  if (key === 'incentives' && value && typeof value === 'object') {
+    for (const period of ['daily', 'weekly', 'bonus']) {
+      const block = value[period];
+      if (!block) continue;
+      if (block.tiers && (!Array.isArray(block.tiers) || block.tiers.length > 8)) {
+        throw bad(`${period} incentives can have at most 8 tiers`);
+      }
+      for (const t of block.tiers || []) {
+        const rides = Number(t?.rides);
+        const amount = Number(t?.amount);
+        if (!Number.isFinite(rides) || rides < 1 || rides > 500) {
+          throw bad(`${period} tier rides must be between 1 and 500`);
+        }
+        if (!Number.isFinite(amount) || amount < 1 || amount > 50000) {
+          throw bad(`${period} tier amount must be between ₹1 and ₹50,000`);
+        }
+      }
+    }
+  }
+
   if (key === 'content' && value && typeof value === 'object') {
     if (value.faqs && (!Array.isArray(value.faqs) || value.faqs.length > 30)) {
       throw bad('FAQs must be a list of at most 30 items');

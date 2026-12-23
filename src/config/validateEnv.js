@@ -23,6 +23,9 @@ function validateEnv() {
     if (!/^https:\/\//.test(config.publicApiUrl)) errors.push('PUBLIC_API_URL must be the https API domain');
     if (!config.razorpay.keyId || !config.razorpay.keySecret) warnings.push('Razorpay keys missing — wallet top-up disabled');
     if (config.razorpay.keyId && !config.razorpay.webhookSecret) warnings.push('RAZORPAY_WEBHOOK_SECRET missing — webhook settle disabled');
+    if (config.allowPaymentSimulation) {
+      errors.push('ALLOW_PAYMENT_SIMULATION must be false in production');
+    }
     if (!config.digilocker.clientId) warnings.push('DigiLocker not configured — partners must upload Aadhaar/DL photos');
     if (!config.googleMapsApiKey) warnings.push('GOOGLE_MAPS_API_KEY missing — places search uses fallback');
     if (config.sms.provider === 'msg91' && (!config.sms.msg91AuthKey || !config.sms.msg91TemplateId)) {

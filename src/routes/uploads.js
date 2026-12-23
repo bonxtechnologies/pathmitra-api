@@ -9,7 +9,7 @@ const router = express.Router();
 
 function ownerFor(user, purpose) {
   if (purpose === 'KYC' || purpose === 'VEHICLE') return user.driver?.id || null;
-  // AVATAR + RIDE_SELFIE + RIDE_VOICE: any signed-in user (passenger or partner)
+  // AVATAR + RIDE_SELFIE + RIDE_VOICE + CHAT_IMAGE + NOTIFY_IMAGE: signed-in user id
   return user.id;
 }
 
@@ -17,6 +17,12 @@ function ownerFor(user, purpose) {
 router.post('/presign', authenticate, async (req, res, next) => {
   try {
     const { purpose = 'KYC', docType, contentType, size } = req.body || {};
+    if (purpose === 'NOTIFY_IMAGE') {
+      // Admin-only promo banners — passengers must not mint public notify keys
+      if (!req.can('notifications.broadcast')) {
+        return fail(res, 'Admin notify permission required', 403);
+      }
+    }
     const ownerId = ownerFor(req.user, purpose);
     if (!ownerId) {
       return fail(
@@ -47,23 +53,33 @@ router.post('/view-url', authenticate, async (req, res, next) => {
   }
 });
 
-/** Dev-only local disk target that mimics S3 presigned PUT/GET */
-router.put(
-  '/local',
-  express.raw({ type: () => true, limit: config.aws.maxUploadBytes }),
-  async (req, res, next) => {
-    try {
-      if (storage.useS3()) return fail(res, 'Local uploads disabled', 404);
-      const { key, ct } = storage.verifyLocalToken(String(req.query.token || ''), 'put');
-      if (ct && req.headers['content-type'] !== ct) return fail(res, 'Content-Type mismatch', 400);
-      if (!req.body?.length) return fail(res, 'Empty file', 400);
-      await storage.writeLocal(key, req.body);
-      return res.status(200).end();
-    } catch (e) {
-      next(e);
+/** Dev-only local disk target that mimics S3 presigned PUT/GET.
+ * Binary body is parsed in server.js (before express.json) when possible.
+ */
+router.put('/local', async (req, res, next) => {
+  try {
+    if (storage.useS3()) return fail(res, 'Local uploads disabled', 404);
+    const { key, ct } = storage.verifyLocalToken(String(req.query.token || ''), 'put');
+    const got = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (ct && got && got !== String(ct).toLowerCase()) return fail(res, 'Content-Type mismatch', 400);
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || []);
+    const isNotifyWebp = String(key).startsWith('notify_image/') && String(ct).includes('webp');
+    // Guard against broken clients that PUT error text (e.g. literal "File not found")
+    // Notify WebP can be small; other uploads keep the 512B floor.
+    if (body.length < (isNotifyWebp ? 32 : 512)) return fail(res, 'Empty or invalid file', 400);
+    if (isNotifyWebp && body.length > storage.NOTIFY_IMAGE_MAX_BYTES) {
+      return fail(res, 'Notify image must be WebP under 200 KB', 400);
     }
+    const head = body.slice(0, 16).toString('utf8');
+    if (/file not found|not found|unauthorized|error/i.test(head)) {
+      return fail(res, 'Invalid upload payload', 400);
+    }
+    await storage.writeLocal(key, body);
+    return res.status(200).end();
+  } catch (e) {
+    next(e);
   }
-);
+});
 
 router.get('/local', async (req, res, next) => {
   try {
@@ -76,6 +92,16 @@ router.get('/local', async (req, res, next) => {
     }
     const full = storage.localPath(key);
     if (!fs.existsSync(full)) return fail(res, 'Not found', 404);
+    const ext = String(full).split('.').pop()?.toLowerCase();
+    const contentType =
+      ext === 'webp'
+        ? 'image/webp'
+        : ext === 'png'
+          ? 'image/png'
+          : ext === 'pdf'
+            ? 'application/pdf'
+            : 'image/jpeg';
+    res.set('Content-Type', contentType);
     res.set('Cross-Origin-Resource-Policy', 'cross-origin');
     res.set('Cache-Control', 'private, no-store');
     res.set('Content-Disposition', 'inline');

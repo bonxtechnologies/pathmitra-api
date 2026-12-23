@@ -84,6 +84,12 @@ module.exports = {
     /** RazorpayX payouts for partner withdrawals (optional; manual payout if blank) */
     payoutAccountNo: process.env.RAZORPAYX_ACCOUNT_NO || '',
   },
+  /**
+   * Dev-only free money paths (mock top-up confirm, QR simulate).
+   * Never enable on shared/staging DBs that hold real balances.
+   */
+  allowPaymentSimulation: bool(process.env.ALLOW_PAYMENT_SIMULATION, false),
+
   aws: {
     region: process.env.AWS_REGION || 'ap-south-1',
     /** Private bucket for KYC / profile uploads (block all public access) */
@@ -93,6 +99,28 @@ module.exports = {
     maxUploadBytes: parseInt(process.env.S3_MAX_UPLOAD_BYTES || String(8 * 1024 * 1024), 10),
   },
   googleMapsApiKey: process.env.GOOGLE_MAPS_API_KEY || '',
+  /**
+   * Agora Voice RTC (in-app calls over data).
+   * Free tier: 10k minutes/month. Leave blank → API returns demo sessions (UI only).
+   */
+  agora: {
+    appId: process.env.AGORA_APP_ID || '',
+    appCertificate: process.env.AGORA_APP_CERTIFICATE || '',
+    maxCallSec: int(process.env.AGORA_MAX_CALL_SEC, 60),
+  },
+
+  /** OAuth Web client ID(s) allowed to mint Google ID tokens for passenger sign-in */
+  googleAuth: {
+    clientIds: String(
+      process.env.GOOGLE_WEB_CLIENT_ID ||
+        process.env.GOOGLE_CLIENT_IDS ||
+        process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ||
+        ''
+    )
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  },
   push: {
     /**
      * Device push:
@@ -125,10 +153,28 @@ module.exports = {
   payouts: {
     minWithdrawal: Number(process.env.MIN_WITHDRAWAL || '1000'),
   },
+  wallet: {
+    topupMin: Number(process.env.WALLET_TOPUP_MIN || '1'),
+    topupMax: Number(process.env.WALLET_TOPUP_MAX || '50000'),
+    quickAmounts: String(process.env.WALLET_TOPUP_QUICK || '100,200,500,1000')
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 0),
+  },
   /** Passenger refer & earn (ride-only wallet credit) */
   referrals: {
     rewardAmount: Number(process.env.REFERRAL_REWARD || '200'),
     shareBaseUrl: process.env.REFERRAL_SHARE_BASE || 'https://pathmitra.in/ref',
+  },
+  /** Parcel live-track share links (HTTPS → app or single web screen) */
+  parcelTrack: {
+    shareBaseUrl: process.env.PARCEL_TRACK_SHARE_BASE || 'https://pathmitra.in/p',
+    /** Max link lifetime from create (hours) */
+    maxAgeHours: Number(process.env.PARCEL_TRACK_MAX_AGE_HOURS || '48'),
+    /** Keep link usable this many hours after COMPLETED */
+    afterCompleteHours: Number(process.env.PARCEL_TRACK_AFTER_COMPLETE_HOURS || '2'),
+    /** Coarse map precision (~3 decimals ≈ 110 m) */
+    coarseDecimals: Number(process.env.PARCEL_TRACK_COARSE_DECIMALS || '3'),
   },
   /** Comma-separated phones allowed to create the first SUPER_ADMIN via admin OTP login */
   adminBootstrapPhones: String(process.env.ADMIN_BOOTSTRAP_PHONES || '')

@@ -23,6 +23,13 @@ async function getBalance(userId) {
   return ensureWallet(userId);
 }
 
+/** Cash that may leave the wallet (referrals stay as ride-only). */
+function withdrawableOf(wallet) {
+  const balance = Number(wallet?.balance || 0);
+  const rideOnly = Math.max(0, Number(wallet?.rideOnlyBalance || 0));
+  return Number(Math.max(0, balance - rideOnly).toFixed(2));
+}
+
 /**
  * Credit with row lock + optional rideId+type idempotency (safe under retries).
  */
@@ -70,7 +77,16 @@ async function afterChange(tx, row, txn, opts) {
   });
   if (opts.notify) {
     const { userId = row.userId, title, body, data } = opts.notify;
-    await outbox.add(tx, 'notify.user', { userId, title, body, data: data || { type: 'WALLET' } });
+    const payload = {
+      type: 'WALLET',
+      txnId: txn.id,
+      ...(txn.rideId ? { rideId: txn.rideId } : {}),
+      ...(txn.reference ? { reference: String(txn.reference) } : {}),
+      ...(data && typeof data === 'object' ? data : {}),
+    };
+    payload.type = payload.type || 'WALLET';
+    payload.txnId = txn.id;
+    await outbox.add(tx, 'notify.user', { userId, title, body, data: payload });
   }
 }
 
@@ -84,7 +100,8 @@ async function creditInTx(tx, walletId, amount, type, rideId = null, notes = nul
   if (existing) return existing;
 
   const balanceAfter = Number((Number(row.balance) + Number(amount)).toFixed(2));
-  const rideOnly = opts.rideOnly || type === 'REFERRAL_CREDIT';
+  // Explicit rideOnly:false (partner referrals) wins; otherwise REFERRAL_CREDIT stays ride-only.
+  const rideOnly = opts.rideOnly !== undefined ? !!opts.rideOnly : type === 'REFERRAL_CREDIT';
   const rideOnlyAfter = rideOnly
     ? Number((Number(row.rideOnlyBalance || 0) + Number(amount)).toFixed(2))
     : Number(row.rideOnlyBalance || 0);
@@ -124,7 +141,7 @@ async function debitInTx(tx, walletId, amount, type, rideId = null, notes = null
   const existing = await findDuplicate(tx, walletId, type, rideId, opts.reference);
   if (existing) return existing;
   if (!opts.allowNegative && Number(row.balance) < Number(amount)) {
-    throw Object.assign(new Error('Insufficient wallet balance'), { status: 400 });
+    throw require('../lib/i18n').appError('INSUFFICIENT_BALANCE', 400);
   }
 
   const balanceAfter = Number((Number(row.balance) - Number(amount)).toFixed(2));
@@ -193,6 +210,7 @@ module.exports = {
   ensureWallet,
   ensureWalletTx,
   getBalance,
+  withdrawableOf,
   credit,
   debit,
   creditInTx,

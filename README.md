@@ -55,5 +55,8 @@ See `../docs/REDIS.md`. Used for OTP, rate limits, JWT revoke, GEO/H3 presence, 
 | POST | `/api/rides` | Book → `SEARCHING` (batch assign) |
 | POST | `/api/drivers/online` | Online + geo index |
 | POST | `/api/drivers/location` | Adaptive location ingest |
+| GET/PATCH | `/api/drivers/preferences` | Partner ride prefs (local / scheduled / intercity, sound, voice nav). Dispatch, nearby offers, and accept skip partners who turned a type off. Scheduled rides off also hides corridor demand. |
+| GET | `/api/notifications` | Inbox, last 30 days. Incoming calls and ride chat are push-only. Ride/trip rows include `categorySlug`. |
+| GET | `/api/wallet/transactions` | Trip rows include `category`, `categorySlug`, public `rideNumber`, from/to labels |
 
 Docs: `../docs/DISPATCH.md`, `../docs/MAPS_AND_LOCATION.md`, `../docs/ARCHITECTURE.md`

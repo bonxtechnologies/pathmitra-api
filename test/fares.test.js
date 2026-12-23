@@ -23,17 +23,19 @@ test('parcel uses its own minimum and per-km rate', () => {
   assert.equal(fares.fareFor(bike, 'PARCEL', 6), 60);
 });
 
-test('other-city parcel needs covering outstation slabs', () => {
+test('other-city parcel uses parcel rates (not outstation slabs)', () => {
   assert.equal(fares.fareFor(bike, 'PARCEL', 80, { outstation: true }), 800);
-  assert.equal(fares.fareFor(bike, 'PARCEL', 120, { outstation: true }), null);
-  assert.equal(fares.fareFor({ ...bike, outstationSlabs: [] }, 'PARCEL', 80, { outstation: true }), null);
+  assert.equal(fares.fareFor(bike, 'PARCEL', 120, { outstation: true }), 1200);
+  assert.equal(fares.fareFor({ ...bike, outstationSlabs: [] }, 'PARCEL', 80, { outstation: true }), 800);
   assert.equal(fares.coversOutstation(bike, 80), true);
   assert.equal(fares.coversOutstation(bike, 120), false);
 });
 
 test('outstation detection by distance or cities', () => {
   assert.equal(fares.isOutstation({ distanceKm: 51 }), true);
-  assert.equal(fares.isOutstation({ distanceKm: 10, fromCity: 'Delhi', toCity: 'Agra' }), true);
+  // Short hops stay city rides even if city labels differ (noisy geocoder / draft defaults)
+  assert.equal(fares.isOutstation({ distanceKm: 10, fromCity: 'Delhi', toCity: 'Agra' }), false);
+  assert.equal(fares.isOutstation({ distanceKm: 35, fromCity: 'Delhi', toCity: 'Agra' }), true);
   assert.equal(fares.isOutstation({ distanceKm: 10, fromCity: 'Delhi', toCity: 'Delhi' }), false);
 });
 
@@ -43,6 +45,15 @@ test('other city uses the first slab that covers the distance', () => {
   assert.equal(fares.fareFor(bike, 'MULTI_CITY', 51), 900);
   assert.equal(fares.fareFor(bike, 'MULTI_CITY', 101), null);
   assert.equal(fares.maxOutstationKm(bike), 100);
+});
+
+test('personal openDestination extrapolates beyond last outstation slab', () => {
+  // Beyond 100 km slab: 900 + 1×9 = 909
+  assert.equal(fares.fareFor(bike, 'MULTI_CITY', 101, { openDestination: true }), 909);
+  assert.equal(
+    fares.fareFor({ ...bike, outstationSlabs: [] }, 'MULTI_CITY', 80, { openDestination: true }),
+    720
+  );
 });
 
 test('waiting is free for the first minutes, then per minute', () => {

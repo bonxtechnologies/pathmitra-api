@@ -2,8 +2,8 @@
  * Fare rules per vehicle category — the single place fares are worked out.
  * City ride & parcel: distance × per-km rate, never below the minimum fare.
  * Other city (MULTI_CITY): the first distance slab that covers the trip.
- * Other-city parcel: same per-km parcel fare, but the category must have outstation
- * slabs that cover the trip (empty slabs = that vehicle is off for other-city work).
+ * Parcel (city or other-city): always parcelMinFare / parcelPerKm — capacity is
+ * gated by parcelMaxKg, not by outstation slabs.
  * Waiting at pickup (city ride & parcel): free minutes, then a rate per minute, paid to the partner.
  */
 
@@ -31,18 +31,23 @@ function maxOutstationKm(category) {
   return slabs.length ? slabs[slabs.length - 1].upToKm : 0;
 }
 
-/** True when cities differ or straight-line km is over the outstation threshold */
+/**
+ * True when the trip is outstation.
+ * Distance always wins over OUTSTATION_KM; city labels only count on longer hops
+ * (same rule as the passenger app) so a short same-metro trip is never billed
+ * as MULTI_CITY just because geocoder cities differ or draft defaults leak in.
+ */
 function isOutstation({ fromCity, toCity, distanceKm } = {}) {
   const km = num(distanceKm);
   if (km > OUTSTATION_KM) return true;
   const a = String(fromCity || '').trim().toLowerCase();
   const b = String(toCity || '').trim().toLowerCase();
-  return Boolean(a && b && a !== b);
+  return Boolean(a && b && a !== b && km > 30);
 }
 
 /**
- * Whether this category may take an other-city trip of `distanceKm`.
- * MULTI_CITY and outstation parcels both require a covering outstation slab.
+ * Whether this category may take an other-city MULTI_CITY trip of `distanceKm`.
+ * Parcels do not use this — they use parcelMaxKg + parcel rates.
  */
 function coversOutstation(category, distanceKm) {
   const slabs = cleanSlabs(category.outstationSlabs);
@@ -50,16 +55,28 @@ function coversOutstation(category, distanceKm) {
   return slabs.some((s) => num(distanceKm) <= s.upToKm);
 }
 
-/** ₹ for the trip, or null when no slab covers an other-city distance */
+/**
+ * ₹ for the trip, or null when no slab covers an other-city MULTI_CITY distance.
+ * openDestination (Personal Ride): never block — beyond slabs extrapolate with perKmRate,
+ * or use city distance pricing if the category has no slabs.
+ */
 function fareFor(category, type, distanceKm, opts = {}) {
   const km = Math.max(0, num(distanceKm));
   if (type === 'MULTI_CITY') {
-    const slab = cleanSlabs(category.outstationSlabs).find((s) => km <= s.upToKm);
-    return slab ? slab.fare : null;
+    const slabs = cleanSlabs(category.outstationSlabs);
+    const slab = slabs.find((s) => km <= s.upToKm);
+    if (slab) return slab.fare;
+    if (opts.openDestination) {
+      if (slabs.length) {
+        const last = slabs[slabs.length - 1];
+        const extraKm = Math.max(0, km - last.upToKm);
+        return Math.round(last.fare + extraKm * num(category.perKmRate));
+      }
+      return Math.round(Math.max(num(category.minFare), km * num(category.perKmRate)));
+    }
+    return null;
   }
   if (type === 'PARCEL') {
-    // Other-city parcels keep parcel rates, but Bike/Auto stay off unless admin set slabs
-    if (opts.outstation && !coversOutstation(category, km)) return null;
     return Math.round(Math.max(num(category.parcelMinFare), km * num(category.parcelPerKm)));
   }
   return Math.round(Math.max(num(category.minFare), km * num(category.perKmRate)));

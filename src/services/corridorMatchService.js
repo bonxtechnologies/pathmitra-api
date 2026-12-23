@@ -1,8 +1,8 @@
 /**
  * Corridor match — passenger intents + request/accept on published route trips.
- * Privacy: no phone / plate until ACCEPTED. Fare ask ≤ system × (1 + maxAskMarkupPct).
+ * Privacy: no phone until ACCEPTED (plate shown on schedule list). Fare ask ≤ system × (1 + maxAskMarkupPct).
  * Bike/Auto/E-Rick: map pin within flexiblePinRadiusKm; Car/Bus: fixed boarding points only.
- * Pay after accept: WALLET (held) | UPI | CASH (collected at/after trip).
+ * Pay before inventory lock: WALLET (held on accept) or prepaid UPI (captured at request).
  */
 const prisma = require('../config/db');
 const settingsService = require('./settingsService');
@@ -11,10 +11,14 @@ const ledger = require('./ledgerService');
 const outbox = require('./outboxService');
 const { haversineKm } = require('../lib/geo');
 const routeTripService = require('./routeTripService');
+const { appError } = require('../lib/i18n');
 
-const bad = (message, status = 400) => Object.assign(new Error(message), { status });
+const bad = (message, status = 400, code = null) => {
+  if (code) return appError(code, status, null, message);
+  return Object.assign(new Error(message), { status });
+};
 const PAYMENT_METHODS = ['WALLET', 'CASH', 'UPI'];
-const OPEN_BOOKING = ['CONFIRMED', 'WAITLIST', 'BOARDED'];
+const OPEN_BOOKING = ['PENDING_PAYMENT', 'CONFIRMED', 'WAITLIST', 'BOARDED'];
 const SEAT_USING = ['CONFIRMED', 'BOARDED'];
 const FIXED_POINT_SLUGS = new Set(['car', 'bus', '4-wheeler', 'cab']);
 const round2 = (n) => Number(Number(n || 0).toFixed(2));
@@ -23,6 +27,24 @@ function randomCode(len, chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789') {
   return Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
 }
 const otp4 = () => String(Math.floor(1000 + Math.random() * 9000));
+
+function tripVehicleNotify(trip) {
+  const slug = trip?.vehicle?.category?.slug || trip?.vehicle?.categorySlug || null;
+  const name = trip?.vehicle?.category?.name || slug;
+  return {
+    ...(slug ? { categorySlug: String(slug) } : {}),
+    ...(name ? { vehicleCategory: String(name) } : {}),
+  };
+}
+
+async function scheduledRidesOn(driverId) {
+  if (!driverId) return true;
+  const driver = await prisma.driver.findUnique({
+    where: { id: driverId },
+    select: { acceptScheduledRides: true },
+  });
+  return driver?.acceptScheduledRides !== false;
+}
 
 function ymdFromDate(d) {
   const p = (() => {
@@ -56,6 +78,27 @@ function systemStretchFare(fromStop, toStop, seats, s) {
 
 function maxAsk(systemFare, s) {
   return Math.ceil(systemFare * (1 + (Number(s.maxAskMarkupPct) || 0.1)));
+}
+
+/** Floor ask so clients cannot undercut system fare (default = 100% of system). */
+function minAsk(systemFare, s) {
+  const pct = Number(s.minAskFloorPct);
+  const floorPct = Number.isFinite(pct) && pct > 0 ? pct : 1;
+  return Math.max(1, Math.floor(systemFare * floorPct));
+}
+
+function assertAskInBand(ask, systemFare, s) {
+  if (!(ask > 0)) throw bad('Enter a valid fare');
+  const floor = minAsk(systemFare, s);
+  const cap = maxAsk(systemFare, s);
+  if (ask < floor) {
+    throw bad(`Fare cannot be below ₹${floor} (system ₹${systemFare})`);
+  }
+  if (ask > cap) {
+    throw bad(
+      `Fare cannot exceed ₹${cap} (system ₹${systemFare} + ${Math.round((Number(s.maxAskMarkupPct) || 0.1) * 100)}%)`
+    );
+  }
 }
 
 async function walletTx(tx, userId, delta, { type, reference, notes, driverId = null, allowNegative = false }) {
@@ -150,6 +193,98 @@ function bestStretch(trip, from, to, radiusKm) {
   return best;
 }
 
+/**
+ * Intent category vs trip vehicle.
+ * Empty wantSlug = Any vehicle (route partners of every category).
+ * Set wantSlug = only that category (plus car↔taxi).
+ * Never used alone — caller must also require a covering scheduled stretch.
+ */
+function categoryMatchesWant(wantSlug, trip) {
+  const want = String(wantSlug || '')
+    .trim()
+    .toLowerCase();
+  if (!want) return true;
+  const slug = String(trip?.vehicle?.category?.slug || '').toLowerCase();
+  const name = String(trip?.vehicle?.category?.name || '').toLowerCase();
+  if (!slug && !name) return false;
+  if (slug === want || name === want) return true;
+  if (slug.includes(want) || name.includes(want)) return true;
+  // car / taxi treated as one family for targeted cab asks
+  if ((want === 'car' || want === 'taxi') && (slug === 'car' || slug === 'taxi' || name.includes('taxi') || name.includes('cab'))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Push ONLY partners who already scheduled a trip covering this pickup→drop on the same day.
+ * - Any vehicle (no categorySlug): every such partner on that route
+ * - Specific vehicle (bike/car/…): only partners whose scheduled trip is that category AND covers the route
+ * Partners with no covering schedule on this corridor are never notified.
+ */
+async function notifyPartnersForIntent(intent) {
+  if (!intent?.id) return 0;
+  const s = await settingsService.get('routeTrips');
+  const { start, end } = routeTripService.istDayRange(intent.dateYmd);
+  const boardR = Number(s.boardRadiusKm) || 8;
+  const flexR = Number(s.flexiblePinRadiusKm) || 3;
+  const trips = await prisma.routeTrip.findMany({
+    where: {
+      status: { in: ['SCHEDULED', 'RUNNING'] },
+      departAt: { gte: new Date(start.getTime() - 24 * 3600 * 1000), lt: end },
+    },
+    include: {
+      stops: { orderBy: { seq: 'asc' } },
+      vehicle: { include: { category: true } },
+      driver: { select: { userId: true, acceptScheduledRides: true } },
+    },
+    take: 300,
+  });
+  const from = { lat: intent.fromLat, lng: intent.fromLng };
+  const to = { lat: intent.toLat, lng: intent.toLng };
+  const wantSlug = intent.categorySlug ? String(intent.categorySlug).toLowerCase() : null;
+  const notified = new Set();
+  const fromLabel = intent.fromLabel || intent.fromCity || 'pickup';
+  const toLabel = intent.toLabel || intent.toCity || 'drop';
+  const title = wantSlug ? 'Passenger looking for your vehicle' : 'Passenger on your route';
+  const body = wantSlug
+    ? `Someone wants a ${wantSlug} from ${fromLabel} to ${toLabel} on ${intent.dateYmd}. Open trip demand to invite.`
+    : `Someone needs a ride from ${fromLabel} to ${toLabel} on ${intent.dateYmd}. Open trip demand to invite.`;
+
+  for (const trip of trips) {
+    // Gate 1: same calendar day
+    if (ymdFromDate(trip.departAt) !== intent.dateYmd) continue;
+    // Gate 2: trip must already cover this pickup→drop (same route stretch)
+    const slug = trip.vehicle?.category?.slug || '';
+    const radius = isFlexibleCategory(slug, s) ? Math.max(boardR, flexR) : boardR;
+    const stretch = bestStretch(trip, from, to, radius);
+    if (!stretch) continue;
+    // Gate 3: specific vehicle → that category only; any vehicle → all route partners
+    if (!categoryMatchesWant(wantSlug, trip)) continue;
+    if (trip.driver?.acceptScheduledRides === false) continue;
+
+    const uid = trip.driver?.userId;
+    if (!uid || notified.has(uid)) continue;
+    notified.add(uid);
+    notificationService
+      .notifyUser(
+        uid,
+        title,
+        body,
+        {
+          type: 'CORRIDOR_DEMAND',
+          tripId: trip.id,
+          intentId: intent.id,
+          ...tripVehicleNotify(trip),
+          anyVehicle: !wantSlug,
+        },
+        { channelId: 'rides' }
+      )
+      .catch(() => {});
+  }
+  return notified.size;
+}
+
 function coachLabel(vehicle) {
   const bits = [];
   if (vehicle?.isAc === true) bits.push('AC');
@@ -161,7 +296,12 @@ function coachLabel(vehicle) {
   return bits.join(' ');
 }
 
-function publicTripCard(t, stretch, s, { reveal = false, rating = null, routeTrips = 0 } = {}) {
+function publicTripCard(
+  t,
+  stretch,
+  s,
+  { reveal = false, showPlate = false, rating = null, routeTrips = 0, ratingCount = 0 } = {}
+) {
   const slug = t.vehicle?.category?.slug || '';
   const flexible = isFlexibleCategory(slug, s);
   const publishedFare = (stretch.b.fareFromStart - stretch.a.fareFromStart);
@@ -175,7 +315,7 @@ function publicTripCard(t, stretch, s, { reveal = false, rating = null, routeTri
   const isDirect = stretch.b.seq - stretch.a.seq === 1;
   const operatorName = t.vehicle?.operatorName || null;
   const driverName = t.driver?.user?.name || null;
-  // Schedule marketplace: show operator / owner name; phone & plate stay private until accept
+  // Schedule marketplace: show operator / owner name + plate; phone stays private until accept
   const listName = operatorName || driverName || 'Partner';
   const modelBits = [t.vehicle?.make, t.vehicle?.model].filter(Boolean).join(' ');
   const live = t.status === 'RUNNING';
@@ -233,27 +373,39 @@ function publicTripCard(t, stretch, s, { reveal = false, rating = null, routeTri
       systemPerSeat: sys.suggested,
       maxAskPerSeat: maxAsk(sys.suggested, s),
       km: sys.km,
+      /** Category day-hire rates (whole-vehicle charter uses these, not per-seat × seats). */
+      minFare: Number(t.vehicle?.category?.minFare) || null,
+      perKmRate: Number(t.vehicle?.category?.perKmRate) || null,
+      outstationSlabs: Array.isArray(t.vehicle?.category?.outstationSlabs)
+        ? t.vehicle.category.outstationSlabs
+        : null,
     },
     vehicle: {
       category: t.vehicle?.category?.name || null,
       categorySlug: slug,
+      /** Brand (make) — e.g. Honda, Maruti */
+      make: t.vehicle?.make || null,
+      /** Model name only — e.g. City, Swift */
+      modelName: t.vehicle?.model || null,
+      /** Combined "Make Model" for older clients */
       model: reveal ? modelBits || (t.vehicle?.category?.name || 'Vehicle') : modelBits || (t.vehicle?.category?.name || 'Vehicle'),
       color: reveal ? t.vehicle?.color : null,
-      // Bus marketplace: show plate on details before book (phone still gated)
-      plateNumber:
-        reveal || String(slug).toLowerCase() === 'bus'
-          ? t.vehicle?.plateNumber || null
-          : null,
+      // Plate shown on schedule / charter lists for all vehicles (phone still gated)
+      plateNumber: t.vehicle?.plateNumber || null,
       isAc: t.vehicle?.isAc == null ? null : Boolean(t.vehicle.isAc),
       seatingType: t.vehicle?.seatingType || null,
       coachLabel: coachLabel(t.vehicle) || null,
       operatorName,
+      seats: t.seatsTotal || t.vehicle?.seats || null,
     },
     partner: {
       name: reveal ? driverName || listName : listName,
       phone: reveal ? (t.driver?.user?.phone || null) : null,
       rating: rating != null ? Number(rating) : null,
+      ratingCount: ratingCount || 0,
       routeTrips: routeTrips || 0,
+      /** Whole-vehicle day hire: whether listed price can be negotiated. */
+      fareNegotiable: t.driver?.fareNegotiable !== false,
     },
     map: {
       path: t.stops.map((x) => ({ lat: x.lat, lng: x.lng })),
@@ -271,14 +423,19 @@ function assertPinRules(trip, body, stretch, s) {
   const pickupLng = num(body.pickupLng);
   const dropLat = num(body.dropLat);
   const dropLng = num(body.dropLng);
+  const liveRunning = String(trip.status || '') === 'RUNNING';
 
   if (!flexible) {
-    // Car/Bus: must board at the chosen stop (no free pin)
-    if (pickupLat != null && haversineKm(pickupLat, pickupLng, stretch.a.lat, stretch.a.lng) > 0.35) {
-      throw bad('Car and Bus board only at the fixed stop. Pick the boarding point on the corridor.');
-    }
-    if (dropLat != null && haversineKm(dropLat, dropLng, stretch.b.lat, stretch.b.lng) > 0.35) {
-      throw bad('Car and Bus drop only at the fixed stop.');
+    // Car/Bus: board/drop at corridor stops (no free pin).
+    // RUNNING live hitch may join within hitchRadius of path/vehicle — still snap
+    // to the matched stop so seat asks can reach the partner popup.
+    if (!liveRunning) {
+      if (pickupLat != null && haversineKm(pickupLat, pickupLng, stretch.a.lat, stretch.a.lng) > 0.35) {
+        throw bad('Car and Bus board only at the fixed stop. Pick the boarding point on the corridor.');
+      }
+      if (dropLat != null && haversineKm(dropLat, dropLng, stretch.b.lat, stretch.b.lng) > 0.35) {
+        throw bad('Car and Bus drop only at the fixed stop.');
+      }
     }
     return {
       pickupLat: stretch.a.lat,
@@ -310,6 +467,19 @@ function assertPinRules(trip, body, stretch, s) {
   };
 }
 
+function truthyFlag(v) {
+  return v === true || v === 1 || v === '1' || v === 'true';
+}
+
+function seatingTypeMatches(vehicleSeating, wanted) {
+  const want = String(wanted || '').toUpperCase().trim();
+  if (!want) return true;
+  const have = String(vehicleSeating || '').toUpperCase();
+  if (want === 'SLEEPER') return have.includes('SLEEP');
+  if (want === 'SEATER') return !have.includes('SLEEP') || have.includes('SEAT');
+  return have.includes(want) || want.includes(have);
+}
+
 async function matchTrips(user, q = {}) {
   const s = await settingsService.get('routeTrips');
   const from = { lat: num(q.fromLat), lng: num(q.fromLng) };
@@ -317,7 +487,16 @@ async function matchTrips(user, q = {}) {
   if (from.lat == null || from.lng == null || to.lat == null || to.lng == null) {
     throw bad('Pickup and drop locations are required');
   }
-  const seats = Math.max(1, Math.min(6, Math.round(Number(q.seats) || 1)));
+  const wholeVehicle = truthyFlag(q.wholeVehicle);
+  // Schedule board: non-RUNNING only (same vehicle may still have a later SCHEDULED run while live).
+  const scheduleOnly =
+    truthyFlag(q.scheduleOnly) || truthyFlag(q.excludeLive) || truthyFlag(q.scheduledOnly);
+  // Whole-vehicle discovery: need ≥1 free seat to list; exclusive book requires fully free later.
+  const seats = wholeVehicle
+    ? 1
+    : Math.max(1, Math.min(6, Math.round(Number(q.seats) || 1)));
+  // Capacity preference is soft-sorted on the client; only seatingType is a hard filter.
+  const seatingType = String(q.seatingType || '').trim() || null;
   const accommodation = String(q.accommodation || 'SEAT').toUpperCase() === 'STANDING' ? 'STANDING' : 'SEAT';
   const categorySlug = q.categorySlug ? String(q.categorySlug).toLowerCase() : null;
   const excludeBus =
@@ -328,7 +507,7 @@ async function matchTrips(user, q = {}) {
 
   const dayTrips = await prisma.routeTrip.findMany({
     where: {
-      status: { in: ['SCHEDULED', 'RUNNING'] },
+      status: scheduleOnly ? 'SCHEDULED' : { in: ['SCHEDULED', 'RUNNING'] },
       departAt: { gte: new Date(start.getTime() - 24 * 3600 * 1000), lt: end },
     },
     include: {
@@ -349,6 +528,7 @@ async function matchTrips(user, q = {}) {
     if (excludeBus && (slug === 'bus' || slug.includes('bus') || catName.includes('bus'))) continue;
     if (categorySlug && slug !== categorySlug && !slug.includes(categorySlug)) continue;
     if (t.womenOnly && user?.customer?.gender !== 'FEMALE') continue;
+    if (seatingType && !seatingTypeMatches(t.vehicle?.seatingType, seatingType)) continue;
     const radius = isFlexibleCategory(slug, s) ? Math.max(boardR, flexR) : boardR;
     const stretch = bestStretch(t, from, to, radius);
     if (!stretch) continue;
@@ -359,7 +539,10 @@ async function matchTrips(user, q = {}) {
     if (!isLive && (boardAt < start.getTime() || boardAt >= end.getTime())) continue;
     if (isLive && (new Date(t.departAt) < start || new Date(t.departAt) >= end)) continue;
     const avail = availability(t, stretch.a.seq, stretch.b.seq);
-    if (accommodation === 'STANDING') {
+    if (wholeVehicle) {
+      // Instant charter: only show vehicles that are fully free on this stretch.
+      if (avail.seatsLeft < Number(t.seatsTotal || 0)) continue;
+    } else if (accommodation === 'STANDING') {
       if ((avail.standingLeft || 0) < seats) continue;
     } else if (avail.seatsLeft < seats) {
       continue;
@@ -371,7 +554,9 @@ async function matchTrips(user, q = {}) {
     const r = ratings[t.driverId] || {};
     return publicTripCard(t, stretch, s, {
       reveal: false,
+      showPlate: wholeVehicle,
       rating: r.rating,
+      ratingCount: r.ratingCount,
       routeTrips: r.routeTrips,
     });
   });
@@ -423,7 +608,9 @@ async function createIntent(user, body = {}) {
     categorySlug: intent.categorySlug,
     excludeBus: body.excludeBus,
   });
-  return { intent, ...matched };
+  // Notify partners who already scheduled covering this corridor (filtered by vehicle when set)
+  const notifiedPartners = await notifyPartnersForIntent(intent).catch(() => 0);
+  return { intent, notifiedPartners, ...matched };
 }
 
 async function myIntents(user) {
@@ -477,13 +664,17 @@ async function cancelIntent(user, id) {
 
 async function createRequest(user, body = {}) {
   if (!user.customer) throw bad('Customer profile required', 403);
+  const duesService = require('./duesService');
+  await duesService.assertPassengerClear(user.id);
   const s = await settingsService.get('routeTrips');
   const tripId = String(body.tripId || '');
   const fromSeq = Math.round(Number(body.fromSeq));
   const toSeq = Math.round(Number(body.toSeq));
   const seats = Math.max(1, Math.min(6, Math.round(Number(body.seats) || 1)));
-  const paymentMethod = String(body.paymentMethod || 'WALLET').toUpperCase();
+  let paymentMethod = String(body.paymentMethod || 'WALLET').toUpperCase();
   if (!PAYMENT_METHODS.includes(paymentMethod)) throw bad('Payment method must be WALLET, CASH or UPI');
+  await duesService.assertRoutePrepaid(paymentMethod);
+  if (paymentMethod === 'CASH') paymentMethod = 'WALLET';
 
   const trip = await prisma.routeTrip.findUnique({
     where: { id: tripId },
@@ -496,6 +687,17 @@ async function createRequest(user, body = {}) {
   });
   if (!trip || !['SCHEDULED', 'RUNNING'].includes(trip.status)) throw bad('This trip is no longer available', 404);
   if (trip.driver.userId === user.id) throw bad('You cannot request your own trip');
+  /**
+   * Scheduled bus seats book directly (routes.book) — no partner Accept queue.
+   * Live RUNNING bus still uses seat requests (Where-to Instant catch).
+   */
+  if (trip.status === 'SCHEDULED' && routeTripService.isBusTrip(trip)) {
+    throw bad(
+      'Book seats directly on this scheduled bus — no partner request needed',
+      400,
+      'BUS_DIRECT_BOOK'
+    );
+  }
   const A = trip.stops[fromSeq];
   const B = trip.stops[toSeq];
   if (!A || !B || toSeq <= fromSeq) throw bad('Choose where you board and get off');
@@ -514,6 +716,12 @@ async function createRequest(user, body = {}) {
     where: { customerId: user.customer.id, tripId: trip.id, status: 'PENDING' },
   });
   if (pending) throw bad('You already have a pending request on this trip', 409);
+  const alreadyBooked = (trip.bookings || []).find(
+    (b) => b.customerId === user.customer.id && b.kind !== 'PARCEL' && OPEN_BOOKING.includes(b.status)
+  );
+  if (alreadyBooked) {
+    throw bad(`You already have booking ${alreadyBooked.code} on this trip`, 409);
+  }
 
   const seatedSys = systemStretchFare(A, B, seats, s);
   const standingFactor = Number(s.standingFareFactor) || 0.7;
@@ -523,9 +731,7 @@ async function createRequest(user, body = {}) {
   const published = (B.fareFromStart - A.fareFromStart) * seats;
   const defaultAsk = accommodation === 'STANDING' ? Math.round(published * standingFactor) : published;
   const ask = body.askFare != null ? Math.round(Number(body.askFare)) : defaultAsk;
-  if (!(ask > 0)) throw bad('Enter a valid fare');
-  const cap = maxAsk(sysFare, s);
-  if (ask > cap) throw bad(`Fare cannot exceed ₹${cap} (system ₹${sysFare} + ${Math.round((Number(s.maxAskMarkupPct) || 0.1) * 100)}%)`);
+  assertAskInBand(ask, sysFare, s);
 
   const pins = assertPinRules(trip, body, { a: A, b: B }, s);
   const ttl = Math.max(5, Number(s.requestTtlMin) || 30);
@@ -558,19 +764,96 @@ async function createRequest(user, body = {}) {
     },
   });
 
+  if (paymentMethod === 'UPI') {
+    const prepaid = require('./prepaidPayService');
+    const order = await prepaid.createPrepaidOrder(
+      user.id,
+      ask,
+      prepaid.CORRIDOR_PREPAID,
+      req.id,
+      { tripId: trip.id }
+    );
+    const view = await requestView(req.id, user, { reveal: false });
+    return { ...view, ...order, needsPayment: true, amount: ask };
+  }
+
+  await notifyPartnerSeatRequest(req, trip, { accommodation, seats, A, B, ask });
+  return requestView(req.id, user, { reveal: false });
+}
+
+async function notifyPartnerSeatRequest(req, trip, { accommodation, seats, A, B, ask }) {
+  const standing = accommodation === 'STANDING';
   notificationService
     .notifyUser(
       trip.driver.userId,
-      accommodation === 'STANDING' ? 'Standing request' : 'Seat request',
-      accommodation === 'STANDING'
+      standing ? 'Standing request' : 'Seat request',
+      standing
         ? `${seats} without seat ${A.name} → ${B.name} · ₹${ask}`
         : `${seats} seat(s) ${A.name} → ${B.name} · ₹${ask}`,
-      { type: 'CORRIDOR_REQUEST', requestId: req.id, tripId: trip.id },
+      {
+        type: 'CORRIDOR_REQUEST',
+        requestId: req.id,
+        tripId: trip.id,
+        tripStatus: trip.status,
+        live: trip.status === 'RUNNING',
+        ...tripVehicleNotify(trip),
+        i18nTitleKey: standing
+          ? 'notify.corridor.standingRequest.title'
+          : 'notify.corridor.seatRequest.title',
+        i18nBodyKey: standing
+          ? 'notify.corridor.standingRequest.body'
+          : 'notify.corridor.seatRequest.body',
+        i18nVars: { seats, from: A.name, to: B.name, ask },
+      },
       { channelId: 'rides' }
     )
     .catch(() => {});
+}
 
-  return requestView(req.id, user, { reveal: false });
+async function confirmPrepaidRequest(payment) {
+  const prepaid = require('./prepaidPayService');
+  const r = await loadRequest(payment.referenceId);
+  if (!r) {
+    await prepaid.refundCaptured({ payment, amount: payment.amount, notes: 'Request missing after pay' });
+    throw bad('Request not found', 404);
+  }
+  if (r.status !== 'PENDING') {
+    if (!r.razorpayPaymentId) {
+      await prepaid.refundCorridorRequest(r, r.askFare, 'Request closed after payment');
+    }
+    throw bad('This request was already handled', 409);
+  }
+  if (!r.razorpayPaymentId) {
+    await prisma.corridorRequest.update({
+      where: { id: r.id },
+      data: { razorpayPaymentId: payment.razorpayPaymentId, paymentMethod: 'UPI' },
+    });
+    await prisma.$transaction((tx) =>
+      prepaid.postPrepaidCapture(tx, { bookingId: r.id, fare: r.askFare, code: r.id })
+    );
+  }
+  const fresh = await loadRequest(r.id);
+  if (fresh.initiatedBy === 'PARTNER') {
+    const user = await prisma.user.findUnique({
+      where: { id: payment.userId },
+      include: { customer: true, driver: true },
+    });
+    return finalizeAccept(fresh, user);
+  }
+  const A = fresh.trip.stops[fresh.fromSeq];
+  const B = fresh.trip.stops[fresh.toSeq];
+  await notifyPartnerSeatRequest(fresh, fresh.trip, {
+    accommodation: fresh.accommodation,
+    seats: fresh.seats,
+    A,
+    B,
+    ask: fresh.askFare,
+  });
+  const user = await prisma.user.findUnique({
+    where: { id: payment.userId },
+    include: { customer: true, driver: true },
+  });
+  return requestView(fresh.id, user, { reveal: false });
 }
 
 async function loadRequest(id) {
@@ -649,14 +932,44 @@ async function myRequests(user, { role } = {}) {
   const rows = await prisma.corridorRequest.findMany({
     where,
     orderBy: { createdAt: 'desc' },
-    take: 60,
+    take: 80,
     include: {
       trip: { include: { stops: { orderBy: { seq: 'asc' } }, vehicle: { include: { category: true } } } },
       customer: { include: { user: { select: { name: true } } } },
     },
   });
-  return rows.map((r) => {
+  const visible = rows.filter((r) => {
+    if (user.driver && role === 'partner' && r.status === 'PENDING' && String(r.paymentMethod).toUpperCase() === 'UPI' && !r.razorpayPaymentId) {
+      return false;
+    }
+    return true;
+  });
+  return visible.map((r) => {
     const initiatedBy = r.initiatedBy === 'PARTNER' ? 'PARTNER' : 'PASSENGER';
+    const tripStatus = r.trip.status;
+    const live = tripStatus === 'RUNNING';
+    const fromStop = r.trip.stops[r.fromSeq];
+    const toStop = r.trip.stops[r.toSeq];
+    const boardAtMs = fromStop?.scheduledAt
+      ? new Date(fromStop.scheduledAt).getTime()
+      : r.trip.departAt
+        ? new Date(r.trip.departAt).getTime()
+        : NaN;
+    // nearNow flag is informational for clients; partner popup uses RUNNING only.
+    // SCHEDULED (any lead) → Seat Requests list, never live offer popup.
+    const nearNowMaxMs = 30 * 60_000;
+    const nearNow =
+      live ||
+      (Number.isFinite(boardAtMs) &&
+        boardAtMs >= Date.now() - 5 * 60_000 &&
+        boardAtMs <= Date.now() + nearNowMaxMs);
+    const durationMin =
+      fromStop?.scheduledAt && toStop?.scheduledAt
+        ? Math.max(
+            1,
+            Math.round((new Date(toStop.scheduledAt) - new Date(fromStop.scheduledAt)) / 60000)
+          )
+        : null;
     return {
       id: r.id,
       status: r.status,
@@ -671,12 +984,27 @@ async function myRequests(user, { role } = {}) {
       expiresAt: r.expiresAt,
       bookingId: r.bookingId,
       createdAt: r.createdAt,
-      from: r.trip.stops[r.fromSeq]?.name,
-      to: r.trip.stops[r.toSeq]?.name,
+      from: fromStop?.name,
+      to: toStop?.name,
+      fromSeq: r.fromSeq,
+      toSeq: r.toSeq,
+      // Partner owns the trip — enough to place waiting counts on the route map/list
+      pickupLat: user.driver && role === 'partner' ? r.pickupLat : undefined,
+      pickupLng: user.driver && role === 'partner' ? r.pickupLng : undefined,
+      pickupLabel: user.driver && role === 'partner' ? r.pickupLabel : undefined,
+      dropLat: user.driver && role === 'partner' ? r.dropLat : undefined,
+      dropLng: user.driver && role === 'partner' ? r.dropLng : undefined,
+      dropLabel: user.driver && role === 'partner' ? r.dropLabel : undefined,
       tripNumber: r.trip.tripNumber,
       tripId: r.tripId,
       departAt: r.trip.departAt,
+      tripStatus,
+      live,
+      nearNow,
+      scheduleId: r.trip.scheduleId || null,
+      durationMin,
       vehicle: r.trip.vehicle?.category?.name,
+      vehicleSlug: r.trip.vehicle?.category?.slug || null,
       passenger: r.status === 'ACCEPTED' ? { name: r.customer.user?.name || 'Passenger' } : { name: 'Passenger' },
     };
   });
@@ -684,6 +1012,16 @@ async function myRequests(user, { role } = {}) {
 
 async function finalizeAccept(r, user) {
   const s = await settingsService.get('routeTrips');
+  const duesService = require('./duesService');
+  const passengerUserId = r.customer?.userId || r.customer?.user?.id;
+  if (!passengerUserId) throw bad('Passenger account not found', 400);
+  await duesService.assertPassengerClear(passengerUserId);
+  const pay = String(r.paymentMethod || 'WALLET').toUpperCase() === 'UPI' ? 'UPI' : 'WALLET';
+  await duesService.assertRoutePrepaid(pay);
+  if (pay === 'UPI' && !r.razorpayPaymentId) {
+    throw bad('Pay with UPI before this seat can be confirmed', 402, 'PAYMENT_REQUIRED');
+  }
+
   const result = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "RouteTrip" WHERE id = ${r.tripId} FOR UPDATE`;
     const trip = await tx.routeTrip.findUnique({
@@ -714,7 +1052,6 @@ async function finalizeAccept(r, user) {
     let code = randomCode(6);
     while (await tx.routeBooking.findUnique({ where: { code } })) code = randomCode(6);
 
-    const walletPay = r.paymentMethod === 'WALLET';
     const booking = await tx.routeBooking.create({
       data: {
         code,
@@ -730,13 +1067,14 @@ async function finalizeAccept(r, user) {
         commissionPct: Number(s.commissionPct) || 0,
         status: 'CONFIRMED',
         boardingOtp: otp4(),
-        paymentMethod: r.paymentMethod,
-        paymentStatus: walletPay ? 'HELD' : 'PENDING',
+        paymentMethod: pay,
+        paymentStatus: 'HELD',
+        ...(pay === 'UPI' ? { razorpayPaymentId: r.razorpayPaymentId } : {}),
       },
     });
 
-    if (walletPay) {
-      await walletTx(tx, r.customer.userId, -r.askFare, {
+    if (pay === 'WALLET') {
+      await walletTx(tx, passengerUserId, -r.askFare, {
         type: 'RIDE_DEBIT',
         reference: `RB:${booking.id}`,
         notes: accommodation === 'STANDING'
@@ -777,7 +1115,16 @@ async function finalizeAccept(r, user) {
       otherUserId,
       'Ride confirmed',
       `${result.A.name} → ${result.B.name} confirmed · see your scheduled trip`,
-      { type: 'ROUTE_BOOKING', bookingId: result.booking.id, requestId: r.id },
+      {
+        type: 'ROUTE_BOOKING',
+        bookingId: result.booking.id,
+        requestId: r.id,
+        tripId: result.trip?.id || r.tripId,
+        ...tripVehicleNotify(result.trip || r.trip),
+        i18nTitleKey: 'notify.corridor.rideConfirmed.title',
+        i18nBodyKey: 'notify.corridor.rideConfirmed.body',
+        i18nVars: { from: result.A.name, to: result.B.name },
+      },
       { channelId: 'rides' }
     )
     .catch(() => {});
@@ -815,16 +1162,24 @@ async function respond(user, id, { accept, reason, rejectCode } = {}) {
       .notifyUser(r.customer.userId, 'Request declined', msg, {
         type: 'CORRIDOR_REQUEST',
         requestId: id,
+        tripId: r.tripId,
+        ...tripVehicleNotify(r.trip),
         rejectCode: code,
+        i18nTitleKey: 'notify.corridor.requestDeclined.title',
+        i18nBodyKey: 'notify.corridor.requestDeclined.body',
+        i18nVars: { message: msg },
       })
       .catch(() => {});
+    if (r.razorpayPaymentId) {
+      await require('./prepaidPayService').refundCorridorRequest(r, r.askFare, 'Seat request declined');
+    }
     return requestView(updated.id, user, { reveal: false });
   }
 
   return finalizeAccept(r, user);
 }
 
-async function passengerRespond(user, id, { accept, reason } = {}) {
+async function passengerRespond(user, id, { accept, reason, paymentMethod } = {}) {
   if (!user.customer) throw bad('Customer profile required', 403);
   const r = await loadRequest(id);
   if (!r || r.customerId !== user.customer.id) throw bad('Request not found', 404);
@@ -841,12 +1196,31 @@ async function passengerRespond(user, id, { accept, reason } = {}) {
       data: { status: 'REJECTED', respondedAt: new Date(), message: reason ? String(reason).slice(0, 200) : r.message },
     });
     notificationService
-      .notifyUser(r.trip.driver.userId, 'Invite declined', `Passenger declined your invite on ${r.trip.tripNumber}.`, {
-        type: 'CORRIDOR_REQUEST',
-        requestId: id,
-      })
+      .notifyUser(
+        r.trip.driver.userId,
+        'Invite declined',
+        `Passenger declined your invite on ${r.trip.tripNumber}.`,
+        {
+          type: 'CORRIDOR_REQUEST',
+          requestId: id,
+          tripId: r.tripId,
+          ...tripVehicleNotify(r.trip),
+          i18nTitleKey: 'notify.corridor.inviteDeclined.title',
+          i18nBodyKey: 'notify.corridor.inviteDeclined.body',
+          i18nVars: { tripNumber: r.trip.tripNumber },
+        }
+      )
       .catch(() => {});
     return requestView(updated.id, user, { reveal: false });
+  }
+
+  const wantPay = String(paymentMethod || r.paymentMethod || 'WALLET').toUpperCase();
+  if (wantPay === 'UPI' && !r.razorpayPaymentId) {
+    const prepaid = require('./prepaidPayService');
+    await prisma.corridorRequest.update({ where: { id: r.id }, data: { paymentMethod: 'UPI' } });
+    const order = await prepaid.createPrepaidOrder(user.id, r.askFare, prepaid.CORRIDOR_PREPAID, r.id, { invite: true });
+    const view = await requestView(r.id, user, { reveal: false });
+    return { ...view, ...order, needsPayment: true, amount: r.askFare };
   }
 
   return finalizeAccept(r, user);
@@ -854,11 +1228,20 @@ async function passengerRespond(user, id, { accept, reason } = {}) {
 
 async function inviteFromIntent(user, body = {}) {
   if (!user.driver) throw bad('Partner profile required', 403);
+  if (!(await scheduledRidesOn(user.driver.id))) {
+    throw bad('Scheduled rides are turned off in Ride preferences', 409, 'SCHEDULED_RIDES_OFF');
+  }
   const s = await settingsService.get('routeTrips');
   const tripId = String(body.tripId || '');
   const intentId = String(body.intentId || '');
-  const paymentMethod = String(body.paymentMethod || 'CASH').toUpperCase();
+  // High security: partner invites must also settle as prepaid wallet on accept
+  let paymentMethod = String(body.paymentMethod || 'WALLET').toUpperCase();
   if (!PAYMENT_METHODS.includes(paymentMethod)) throw bad('Payment method must be WALLET, CASH or UPI');
+  const duesService = require('./duesService');
+  await duesService.assertRoutePrepaid(paymentMethod);
+  if (paymentMethod === 'CASH') paymentMethod = 'WALLET';
+  // Invite stays unpaid until the passenger accepts (wallet debit or UPI checkout then).
+  if (paymentMethod === 'UPI') paymentMethod = 'WALLET';
 
   const trip = await prisma.routeTrip.findFirst({
     where: { id: tripId, driverId: user.driver.id },
@@ -905,9 +1288,7 @@ async function inviteFromIntent(user, body = {}) {
   const seats = intent.seats;
   const sys = systemStretchFare(stretch.a, stretch.b, seats, s);
   const ask = body.askFare != null ? Math.round(Number(body.askFare)) : sys.fare;
-  const cap = maxAsk(sys.fare, s);
-  if (!(ask > 0)) throw bad('Enter a valid fare');
-  if (ask > cap) throw bad(`Fare cannot exceed ₹${cap}`);
+  assertAskInBand(ask, sys.fare, s);
 
   const ttl = Math.max(5, Number(s.requestTtlMin) || 30);
   const req = await prisma.corridorRequest.create({
@@ -939,7 +1320,17 @@ async function inviteFromIntent(user, body = {}) {
       intent.customer.userId,
       'Partner invite',
       `A partner offered ${stretch.a.name} → ${stretch.b.name} · ₹${ask}. Accept or decline.`,
-      { type: 'CORRIDOR_REQUEST', requestId: req.id, tripId: trip.id },
+      {
+        type: 'CORRIDOR_REQUEST',
+        requestId: req.id,
+        tripId: trip.id,
+        tripStatus: trip.status,
+        live: trip.status === 'RUNNING',
+        ...tripVehicleNotify(trip),
+        i18nTitleKey: 'notify.corridor.partnerInvite.title',
+        i18nBodyKey: 'notify.corridor.partnerInvite.body',
+        i18nVars: { from: stretch.a.name, to: stretch.b.name, ask },
+      },
       { channelId: 'rides' }
     )
     .catch(() => {});
@@ -954,15 +1345,28 @@ async function cancelRequest(user, id) {
   if (!mine) throw bad('Request not found', 404);
   if (r.status !== 'PENDING') throw bad('Only pending requests can be cancelled', 409);
   await prisma.corridorRequest.update({ where: { id }, data: { status: 'CANCELLED', respondedAt: new Date() } });
+  if (r.razorpayPaymentId) {
+    await require('./prepaidPayService').refundCorridorRequest(r, r.askFare, 'Seat request cancelled');
+  }
   return { cancelled: true };
 }
 
 async function expireStale() {
   const now = new Date();
+  const stalePaid = await prisma.corridorRequest.findMany({
+    where: { status: 'PENDING', expiresAt: { lt: now }, razorpayPaymentId: { not: null } },
+    take: 80,
+  });
   const [a, b] = await Promise.all([
     prisma.corridorRequest.updateMany({ where: { status: 'PENDING', expiresAt: { lt: now } }, data: { status: 'EXPIRED', respondedAt: now } }),
     prisma.corridorIntent.updateMany({ where: { status: 'OPEN', expiresAt: { lt: now } }, data: { status: 'EXPIRED' } }),
   ]);
+  const prepaid = require('./prepaidPayService');
+  for (const r of stalePaid) {
+    await prepaid.refundCorridorRequest(r, r.askFare, 'Seat request expired').catch((e) =>
+      console.warn('[corridor] expire refund', r.id, e.message)
+    );
+  }
   return { requests: a.count, intents: b.count };
 }
 
@@ -975,6 +1379,7 @@ async function demandNearTrip(user, tripId) {
     include: { stops: { orderBy: { seq: 'asc' } }, vehicle: { include: { category: true } } },
   });
   if (!trip) throw bad('Trip not found', 404);
+  if (!(await scheduledRidesOn(user.driver.id))) return [];
   const dateYmd = ymdFromDate(trip.departAt);
   const intents = await prisma.corridorIntent.findMany({
     where: { status: 'OPEN', dateYmd },
@@ -987,6 +1392,8 @@ async function demandNearTrip(user, tripId) {
 
   const out = [];
   for (const intent of intents) {
+    // Targeted intents only surface to matching vehicle partners; open (any) intents to all
+    if (!categoryMatchesWant(intent.categorySlug, trip)) continue;
     const stretch = bestStretch(trip, { lat: intent.fromLat, lng: intent.fromLng }, { lat: intent.toLat, lng: intent.toLng }, radius);
     if (!stretch) continue;
     if (availability({ ...trip, bookings: [] }, stretch.a.seq, stretch.b.seq).seatsLeft < intent.seats) continue;
@@ -1001,6 +1408,7 @@ async function demandNearTrip(user, tripId) {
       fromApprox: { lat: stretch.a.lat, lng: stretch.a.lng, name: stretch.a.name },
       toApprox: { lat: stretch.b.lat, lng: stretch.b.lng, name: stretch.b.name },
       categorySlug: intent.categorySlug,
+      anyVehicle: !intent.categorySlug,
       createdAt: intent.createdAt,
     });
   }
@@ -1045,4 +1453,5 @@ module.exports = {
   demandNearTrip,
   adminList,
   publicTripCard,
+  confirmPrepaidRequest,
 };

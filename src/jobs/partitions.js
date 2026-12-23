@@ -144,14 +144,14 @@ async function dropExpiredMonths(retentionDays, keepRideIds = []) {
   return { partitioned: true, dropped: done };
 }
 
-/** Read notifications older than `days` (unread ones stay until read) */
+/** Inbox notifications older than `days` — passenger, partner, and admin sends */
 async function trimNotifications(days) {
   const cutoff = new Date(Date.now() - days * 86400000);
   let removed = 0;
   for (;;) {
     const n = await prisma.$executeRaw`
       DELETE FROM "Notification" WHERE "id" IN (
-        SELECT "id" FROM "Notification" WHERE "isRead" = true AND "createdAt" < ${cutoff} LIMIT 5000
+        SELECT "id" FROM "Notification" WHERE "createdAt" < ${cutoff} LIMIT 5000
       )`;
     removed += Number(n);
     if (Number(n) < 5000) break;

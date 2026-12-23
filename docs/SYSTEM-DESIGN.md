@@ -191,7 +191,7 @@ Rules: only one request rebuilds an expired key (lock in Redis core); expiry is 
 - **PostgreSQL (Aurora in AWS):** the source of truth. PgBouncer / RDS Proxy pools connections. Read replicas serve admin lists, reports, audit and support lookups (`DATABASE_READ_URL`).
 - **Indexes:** composite indexes on the hot paths (customerId + createdAt, driverId + status, …). Every list has a hard cap; ride history and wallet transactions page with `?before=<createdAt>` (index walk, no OFFSET scans).
 - **Schema changes:** expand–migrate–contract. Migrations run once per release as a separate one-off task, never on container start.
-- **Partitions (Phase 2):** `RideLocation` is month-partitioned and archived to S3. `AuditLog` stays unpartitioned (hash chain must stay verifiable). `Notification` is trimmed by retention jobs rather than partitioned.
+- **Partitions (Phase 2):** `RideLocation` is month-partitioned and archived to S3. `AuditLog` stays unpartitioned (hash chain must stay verifiable). `Notification` is trimmed by retention jobs rather than partitioned: inbox rows older than 30 days are deleted (read and unread), including admin broadcasts. Incoming-call and ride-chat pushes are not stored in the inbox.
 - **Beyond 5M DAU:** split ride and booking tables by city, with a city → cluster routing map.
 
 ## 7. Scalability and load management

@@ -19,6 +19,12 @@ function maskAccount(no) {
   return s.length > 4 ? `${'X'.repeat(s.length - 4)}${s.slice(-4)}` : s;
 }
 
+function iso(d) {
+  if (!d) return null;
+  const x = d instanceof Date ? d : new Date(d);
+  return Number.isNaN(x.getTime()) ? null : x.toISOString();
+}
+
 function present(a) {
   return {
     id: a.id,
@@ -27,7 +33,7 @@ function present(a) {
     last4: String(a.accountNo).slice(-4),
     ifsc: a.ifsc,
     isPrimary: a.isPrimary,
-    createdAt: a.createdAt,
+    createdAt: iso(a.createdAt),
   };
 }
 

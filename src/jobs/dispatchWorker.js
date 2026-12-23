@@ -13,6 +13,8 @@ let timer = null;
 let busy = false;
 /** zone → { searching, assigned, ms, at } for /metrics */
 const zoneStats = new Map();
+/** Throttle timed-response expiry (~every 20s) — acceptResponseSec is ~90s */
+let lastSilentCheck = 0;
 
 const zoneKey = (zone) => `lock:dispatch:${zone || 'unzoned'}`;
 
@@ -30,9 +32,17 @@ async function dispatchZone(app, zone, lockTtlSec) {
   const started = Date.now();
   try {
     const result = await runDispatchBatch(app.get('io'), { zone });
-    zoneStats.set(zone || 'unzoned', { searching: result.searching, assigned: result.assigned, ms: Date.now() - started, at: Date.now() });
-    if (result.assigned > 0) {
-      console.log(`[dispatch] zone=${zone || 'unzoned'} assigned=${result.assigned} searching=${result.searching} edges=${result.edges}`);
+    zoneStats.set(zone || 'unzoned', {
+      searching: result.searching,
+      assigned: result.assigned || 0,
+      offered: result.offered || 0,
+      ms: Date.now() - started,
+      at: Date.now(),
+    });
+    if ((result.offered || 0) > 0 || (result.assigned || 0) > 0) {
+      console.log(
+        `[dispatch] zone=${zone || 'unzoned'} offered=${result.offered || 0} assigned=${result.assigned || 0} searching=${result.searching} edges=${result.edges}`
+      );
     }
   } catch (e) {
     console.warn(`[dispatch] zone=${zone || 'unzoned'} error:`, e.message);
@@ -56,6 +66,16 @@ function startDispatchWorker(app) {
       // A few zones at once; random order so workers start on different zones
       for (let i = 0; i < zones.length; i += 4) {
         await Promise.all(zones.slice(i, i + 4).map((z) => dispatchZone(app, z.zone, lockTtlSec)));
+      }
+      if (Date.now() - lastSilentCheck > 20_000) {
+        lastSilentCheck = Date.now();
+        const silent = await require('../services/rideReliabilityService')
+          .expireSilentPartners(app.get('io'))
+          .catch((e) => {
+            console.warn('[dispatch] silent partners', e.message);
+            return null;
+          });
+        if (silent?.cancelled) console.log('[dispatch] silent partners', silent);
       }
     } catch (e) {
       console.warn('[dispatch] batch error:', e.message);

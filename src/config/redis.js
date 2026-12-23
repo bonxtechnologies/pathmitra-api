@@ -224,8 +224,15 @@ async function incr(key, ttlSec) {
       return n;
     },
     () => {
-      const cur = Number(memGet(keyFull) || 0) + 1;
-      memSet(keyFull, String(cur), ttlSec);
+      // Match Redis: only set TTL on first incr so the window does not slide forever
+      const existing = memory.kv.get(keyFull);
+      const alive = existing && (!existing.expiresAt || existing.expiresAt > Date.now());
+      const cur = (alive ? Number(existing.value || 0) : 0) + 1;
+      if (!alive) {
+        memSet(keyFull, String(cur), ttlSec);
+      } else {
+        existing.value = String(cur);
+      }
       return cur;
     }
   );

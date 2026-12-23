@@ -1,12 +1,12 @@
 # Production image (optional alternative to the EC2/PM2 path, e.g. for ECS or local prod checks)
-FROM node:22-slim AS deps
+FROM node:26-slim AS deps
 WORKDIR /app
 RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 COPY prisma ./prisma
 RUN npm ci && npx prisma generate
 
-FROM node:22-slim
+FROM node:26-slim
 WORKDIR /app
 RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates curl && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production

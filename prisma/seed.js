@@ -15,9 +15,12 @@
  *   Partner Bike  9811122881  (KYC APPROVED)
  *   Partner Car   9811122882  (KYC UNDER_REVIEW — Approvals queue)
  *   Partner Auto2 9811122883  (KYC REUPLOAD_REQUIRED)
+ *   City fleet    9811122801–2833  (multi-spot Bilaspur hail)
+ *   Corridor      Bilaspur → Bhatapara → Baloda Bazar → Raipur
  */
 require('../src/config/loadEnv');
 const { PrismaClient } = require('@prisma/client');
+const { seedBilaspurDemo } = require('./seedBilaspurDemo');
 
 const prisma = new PrismaClient();
 const isProd = process.env.NODE_ENV === 'production';
@@ -33,9 +36,15 @@ const categories = [
     perKmRate: 9,
     waitFreeMin: 3,
     waitPerMin: 1,
-    outstationSlabs: [],
+    outstationSlabs: slabs([
+      [50, 500],
+      [100, 900],
+      [150, 1300],
+      [200, 1700],
+    ]),
     parcelMinFare: 40,
     parcelPerKm: 10,
+    parcelMaxKg: 5,
     commissionPct: 4,
     sortOrder: 1,
   },
@@ -47,9 +56,15 @@ const categories = [
     perKmRate: 14,
     waitFreeMin: 3,
     waitPerMin: 1.5,
-    outstationSlabs: [],
+    outstationSlabs: slabs([
+      [50, 800],
+      [100, 1400],
+      [150, 2000],
+      [200, 2600],
+    ]),
     parcelMinFare: 60,
     parcelPerKm: 13,
+    parcelMaxKg: 20,
     commissionPct: 5,
     sortOrder: 2,
   },
@@ -61,9 +76,14 @@ const categories = [
     perKmRate: 11,
     waitFreeMin: 3,
     waitPerMin: 1.2,
-    outstationSlabs: [],
+    outstationSlabs: slabs([
+      [50, 700],
+      [100, 1200],
+      [150, 1700],
+    ]),
     parcelMinFare: 50,
     parcelPerKm: 11,
+    parcelMaxKg: 20,
     commissionPct: 5,
     sortOrder: 3,
   },
@@ -86,6 +106,7 @@ const categories = [
     ]),
     parcelMinFare: 100,
     parcelPerKm: 16,
+    parcelMaxKg: 50,
     commissionPct: 8,
     sortOrder: 4,
   },
@@ -104,6 +125,7 @@ const categories = [
     ]),
     parcelMinFare: 80,
     parcelPerKm: 8,
+    parcelMaxKg: 50,
     commissionPct: 10,
     sortOrder: 5,
   },
@@ -119,19 +141,24 @@ const pickupPoints = [
   { name: 'Nehru Chowk', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.0815, lng: 82.1458 },
   { name: 'Maharana Pratap Chowk', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.077, lng: 82.152 },
   { name: 'Mandir Chowk', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.084, lng: 82.139 },
+  { name: 'CMD College', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.0861, lng: 82.1394 },
+  { name: 'Sarkanda', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.0982, lng: 82.1325 },
+  { name: 'Lingiyadih', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.0688, lng: 82.1284 },
+  { name: 'Tifra', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.0495, lng: 82.159 },
+  { name: 'Sipat Road Chowk', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 22.101, lng: 82.168 },
+  { name: 'Uslapur', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Uslapur–Bilaspur', lat: 22.1025, lng: 82.1258 },
+  { name: 'Uslapur Railway Station', city: 'Bilaspur', state: 'Chhattisgarh', corridor: 'Uslapur–Bilaspur', lat: 22.1052, lng: 82.1285 },
   { name: 'Bhatapara Bus Stand', city: 'Bhatapara', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.7357, lng: 81.9466 },
-  { name: 'Simga Chowk', city: 'Simga', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.629, lng: 81.697 },
+  { name: 'Bhatapara Railway Station', city: 'Bhatapara', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.732, lng: 81.938 },
   { name: 'Baloda Bazar Bus Stand', city: 'Baloda Bazar', state: 'Chhattisgarh', corridor: 'Bilaspur–Baloda–Raipur', lat: 21.657, lng: 82.161 },
+  { name: 'Baloda Bazar Chowk', city: 'Baloda Bazar', state: 'Chhattisgarh', corridor: 'Bilaspur–Baloda–Raipur', lat: 21.6615, lng: 82.155 },
   { name: 'Raipur Pandri Bus Stand', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2465, lng: 81.661 },
   { name: 'Raipur Railway Station', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.258, lng: 81.629 },
   { name: 'Telibandha', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2418, lng: 81.6542 },
-  { name: 'Sarsiwa', city: 'Sarsiwa', state: 'Chhattisgarh', corridor: 'Raipur–Sarsiwa', lat: 21.3524, lng: 82.4186 },
   { name: 'GE Road', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2355, lng: 81.6488 },
   { name: 'Magneto The Mall', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2324, lng: 81.6631 },
   { name: 'VIP Road', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2512, lng: 81.6415 },
   { name: 'Shankar Nagar', city: 'Raipur', state: 'Chhattisgarh', corridor: 'Bilaspur–Raipur', lat: 21.2446, lng: 81.6298 },
-  { name: 'Bhilai Supela Chowk', city: 'Bhilai', state: 'Chhattisgarh', corridor: 'Raipur–Durg', lat: 21.209, lng: 81.377 },
-  { name: 'Durg Bus Stand', city: 'Durg', state: 'Chhattisgarh', corridor: 'Raipur–Durg', lat: 21.19, lng: 81.2849 },
 ];
 
 async function ensureUser({ phone, name, role, email, city }) {
@@ -180,7 +207,7 @@ async function setWalletBalance(walletId, balance) {
   await prisma.wallet.update({ where: { id: walletId }, data: { balance } });
 }
 
-async function ensureTxn(walletId, { type, amount, notes, rideId, reference, driverId }) {
+async function ensureTxn(walletId, { type, amount, notes, rideId, reference, driverId, createdAt }) {
   const existing = await prisma.walletTransaction.findFirst({
     where: rideId ? { walletId, rideId, type } : { walletId, reference, type },
   });
@@ -196,8 +223,37 @@ async function ensureTxn(walletId, { type, amount, notes, rideId, reference, dri
       rideId: rideId || null,
       reference: reference || rideId || null,
       notes,
+      ...(createdAt ? { createdAt } : {}),
     },
   });
+}
+
+/** Sample ledger for passenger wallet UI (Rohit / 9810011223) */
+async function seedPassengerWalletDemo(walletId) {
+  const at = (days, h = 10, m = 0) => {
+    const d = new Date();
+    d.setDate(d.getDate() - days);
+    d.setHours(h, m, 0, 0);
+    return d;
+  };
+  const rows = [
+    { type: 'REFERRAL_CREDIT', amount: 200, notes: "From friend's first ride", reference: 'demo-w-ref-1', createdAt: at(0, 8, 12) },
+    { type: 'RIDE_DEBIT', amount: -180, notes: 'Ride to Connaught Place', reference: 'demo-w-ride-1', createdAt: at(1, 11, 18) },
+    { type: 'TOPUP', amount: 500, notes: 'Added via UPI', reference: 'demo-w-topup-1', createdAt: at(2, 9, 40) },
+    { type: 'PROMO_CREDIT', amount: 50, notes: 'WELCOME50 cashback', reference: 'demo-w-promo-1', createdAt: at(3, 10, 0) },
+    { type: 'RIDE_DEBIT', amount: -72, notes: 'Gol Bazar → Bus Stand', reference: 'demo-w-ride-2', createdAt: at(4, 16, 40) },
+    { type: 'REFUND', amount: 68, notes: 'Cancelled ride PM-BSP-C1', reference: 'demo-w-refund-1', createdAt: at(5, 19, 12) },
+    { type: 'TOPUP', amount: 1000, notes: 'Wallet top-up', reference: 'demo-w-topup-2', createdAt: at(6, 14, 30) },
+    { type: 'RIDE_DEBIT', amount: -95, notes: 'Vyapar Vihar → Railway Station', reference: 'demo-w-ride-3', createdAt: at(7, 18, 22) },
+    { type: 'PROMO_CREDIT', amount: 25, notes: 'Weekend ride reward', reference: 'demo-w-promo-2', createdAt: at(8, 12, 5) },
+    { type: 'RIDE_DEBIT', amount: -420, notes: 'Bilaspur → Sipat', reference: 'demo-w-ride-4', createdAt: at(9, 9, 15) },
+    { type: 'REFERRAL_CREDIT', amount: 200, notes: 'Friend completed first trip', reference: 'demo-w-ref-2', createdAt: at(11, 15, 40) },
+    { type: 'TOPUP', amount: 300, notes: 'Wallet top-up', reference: 'demo-w-topup-3', createdAt: at(12, 10, 8) },
+  ];
+  for (const row of rows) {
+    await ensureTxn(walletId, row);
+  }
+  await setWalletBalance(walletId, 1250);
 }
 
 async function seedFixtures(catsBySlug) {
@@ -258,7 +314,7 @@ async function seedFixtures(catsBySlug) {
     data: {
       kycStatus: 'APPROVED',
       kycSubmittedAt: now,
-      isOnline: true,
+      isOnline: false,
       currentLat: 22.0785,
       currentLng: 82.1502,
       lastLocationAt: now,
@@ -286,7 +342,7 @@ async function seedFixtures(catsBySlug) {
     data: {
       kycStatus: 'APPROVED',
       kycSubmittedAt: now,
-      isOnline: true,
+      isOnline: false,
       currentLat: 22.081,
       currentLng: 82.146,
       lastLocationAt: now,
@@ -556,6 +612,14 @@ async function seedFixtures(catsBySlug) {
     update: {},
   });
   await prisma.systemSetting.upsert({
+    where: { key: 'passenger_dues' },
+    create: {
+      key: 'passenger_dues',
+      value: { maxDues: 0, requirePrepaidRouteBookings: true },
+    },
+    update: {},
+  });
+  await prisma.systemSetting.upsert({
     where: { key: 'safety' },
     create: {
       key: 'safety',
@@ -738,6 +802,118 @@ async function seedFixtures(catsBySlug) {
         data: { userId, title, body, data: { type: 'SYSTEM' } },
       });
     }
+  }
+
+  // Partner inbox demo (Ramesh) — diverse types + real staggered dates
+  {
+    const partnerInbox = [
+      {
+        hoursAgo: 1,
+        title: 'New ride request',
+        body: 'Telibandha → VIP Road · ₹95',
+        data: {
+          type: 'RIDE_REQUEST',
+          i18nTitleKey: 'notify.partner.newRequest.title',
+          i18nBodyKey: 'notify.partner.newRequest.body',
+          i18nVars: { from: 'Telibandha', to: 'VIP Road', fare: 95 },
+        },
+      },
+      {
+        hoursAgo: 3,
+        title: 'Payment received',
+        body: '₹120 UPI received for PM-SEED-1002.',
+        data: {
+          type: 'WALLET',
+          i18nTitleKey: 'notify.payment.received.title',
+          i18nBodyKey: 'notify.payment.received.body',
+          i18nVars: { amount: 120, rideNumber: 'PM-SEED-1002' },
+        },
+      },
+      {
+        hoursAgo: 8,
+        title: 'Trip earning',
+        body: '₹145 credited for trip PM-SEED-1001.',
+        data: {
+          type: 'EARNING',
+          i18nTitleKey: 'notify.partner.earning.title',
+          i18nBodyKey: 'notify.partner.earning.body',
+          i18nVars: { amount: 145, rideNumber: 'PM-SEED-1001' },
+        },
+      },
+      {
+        hoursAgo: 20,
+        title: 'Referral reward',
+        body: 'You earned ₹200. A partner you invited completed their first trip.',
+        data: {
+          type: 'REFERRAL',
+          i18nTitleKey: 'notify.referral.reward.title',
+          i18nBodyKey: 'notify.referral.partnerReward.body',
+          i18nVars: { amount: 200 },
+        },
+      },
+      {
+        hoursAgo: 28,
+        title: 'Incentive earned',
+        body: '₹150 credited for completing 10 rides.',
+        data: {
+          type: 'INCENTIVE',
+          i18nTitleKey: 'notify.incentive.reward.title',
+          i18nBodyKey: 'notify.incentive.reward.body',
+          i18nVars: { amount: 150, rides: 10 },
+        },
+      },
+      {
+        hoursAgo: 40,
+        title: 'Payout sent',
+        body: '₹2,500 was transferred to your bank account.',
+        data: {
+          type: 'WITHDRAWAL',
+          i18nTitleKey: 'notify.partner.payout.title',
+          i18nBodyKey: 'notify.partner.payout.body',
+          i18nVars: { amount: '2,500' },
+        },
+      },
+      {
+        hoursAgo: 52,
+        title: 'Weekend bonus',
+        body: 'Complete 8 trips this weekend and unlock ₹300 bonus.',
+        data: {
+          type: 'OFFER',
+          i18nTitleKey: 'notify.incentive.reward.title',
+          i18nBodyKey: 'notify.incentive.reward.body',
+          i18nVars: { amount: 300, rides: 8 },
+        },
+      },
+      {
+        hoursAgo: 72,
+        title: 'KYC approved',
+        body: 'You can go online and accept jobs.',
+        data: {
+          type: 'KYC',
+          i18nTitleKey: 'notify.partner.kycApproved.title',
+          i18nBodyKey: 'notify.partner.kycApproved.body',
+          i18nVars: {},
+        },
+      },
+    ];
+    for (const row of partnerInbox) {
+      const createdAt = new Date(Date.now() - row.hoursAgo * 3600000);
+      const exists = await prisma.notification.findFirst({
+        where: { userId: auto.id, title: row.title, body: row.body },
+      });
+      if (exists) continue;
+      await prisma.notification.create({
+        data: {
+          userId: auto.id,
+          title: row.title,
+          body: row.body,
+          data: row.data,
+          isRead: false,
+          createdAt,
+        },
+      });
+    }
+    console.log('  Partner inbox  seeded demo notifications for Ramesh');
   }
 
   // Live / searchable rides for Rides + dashboard attention
@@ -965,18 +1141,74 @@ async function seedFixtures(catsBySlug) {
     }
   }
 
-  // Withdrawals
-  if (!(await prisma.withdrawalRequest.findFirst({ where: { driverId: autoDriver.id, amount: 1000, status: 'PENDING' } }))) {
-    await prisma.withdrawalRequest.create({
-      data: {
-        driverId: autoDriver.id,
+  // Withdrawals — Ramesh has a live pending + paid/rejected history with real dates
+  {
+    const wdSpecs = [
+      {
         amount: 1000,
         status: 'PENDING',
-        bankAccountName: 'Ramesh Sahu',
+        daysAgo: 1,
         bankAccountNo: '123456789012',
         bankIfsc: 'SBIN0001234',
       },
-    });
+      {
+        amount: 2500,
+        status: 'PAID',
+        daysAgo: 4,
+        bankAccountNo: '123456789012',
+        bankIfsc: 'SBIN0001234',
+        payoutRef: 'UTRPMI2500RAM',
+        processedHoursAfter: 18,
+      },
+      {
+        amount: 1500,
+        status: 'PAID',
+        daysAgo: 11,
+        bankAccountNo: '123456789012',
+        bankIfsc: 'SBIN0001234',
+        payoutRef: 'UTRPMI1500RAM',
+        processedHoursAfter: 12,
+      },
+      {
+        amount: 800,
+        status: 'REJECTED',
+        daysAgo: 18,
+        bankAccountNo: '123456789012',
+        bankIfsc: 'SBIN0001234',
+        adminNotes: 'Account name mismatch — amount returned to wallet',
+        processedHoursAfter: 6,
+      },
+    ];
+    for (const spec of wdSpecs) {
+      const createdAt = new Date(Date.now() - spec.daysAgo * 86400000);
+      const exists = await prisma.withdrawalRequest.findFirst({
+        where: {
+          driverId: autoDriver.id,
+          amount: spec.amount,
+          status: spec.status,
+          ...(spec.payoutRef ? { payoutRef: spec.payoutRef } : {}),
+        },
+      });
+      if (exists) continue;
+      await prisma.withdrawalRequest.create({
+        data: {
+          driverId: autoDriver.id,
+          amount: spec.amount,
+          status: spec.status,
+          bankAccountName: 'Ramesh Sahu',
+          bankAccountNo: spec.bankAccountNo,
+          bankIfsc: spec.bankIfsc,
+          payoutRef: spec.payoutRef || null,
+          adminNotes: spec.adminNotes || null,
+          processedBy: spec.status !== 'PENDING' ? admin.id : null,
+          processedAt:
+            spec.status !== 'PENDING'
+              ? new Date(createdAt.getTime() + (spec.processedHoursAfter || 12) * 3600000)
+              : null,
+          createdAt,
+        },
+      });
+    }
   }
   if (!(await prisma.withdrawalRequest.findFirst({ where: { driverId: bikeDriver.id, amount: 1200, status: 'PAID' } }))) {
     await prisma.withdrawalRequest.create({
@@ -1103,35 +1335,37 @@ async function seedFixtures(catsBySlug) {
   await setWalletBalance(pending.wallet.id, 0);
   await setWalletBalance(reupload.wallet.id, 0);
 
-  // Corridor match fixture: Bilaspur → Bhatapara → Raipur tomorrow (auto = flexible pins)
+  // Corridor match fixture: Bilaspur → Bhatapara → Baloda Bazar → Raipur
   const points = await prisma.pickupPoint.findMany({
     where: {
       OR: [
         { name: 'Bilaspur New Bus Stand' },
         { name: { contains: 'Bhatapara', mode: 'insensitive' } },
+        { name: { contains: 'Baloda', mode: 'insensitive' } },
+        { name: { contains: 'Pandri', mode: 'insensitive' } },
         { name: { contains: 'Raipur', mode: 'insensitive' }, city: { equals: 'Raipur', mode: 'insensitive' } },
       ],
     },
   });
   const bilaspur = points.find((p) => p.name.includes('Bilaspur')) || points[0];
   const bhatapara = points.find((p) => /bhatapara/i.test(p.name) || /bhatapara/i.test(p.city || '')) || null;
-  const raipur = points.find((p) => p.city === 'Raipur' || /raipur/i.test(p.name)) || points[points.length - 1];
+  const baloda = points.find((p) => /baloda/i.test(p.name) || /baloda/i.test(p.city || '')) || null;
+  const raipur =
+    points.find((p) => /pandri/i.test(p.name)) ||
+    points.find((p) => p.city === 'Raipur' || /raipur/i.test(p.name)) ||
+    points[points.length - 1];
   if (bilaspur && raipur) {
     const departAt = new Date(Date.now() + 26 * 3600 * 1000);
     const exists = await prisma.routeTrip.findFirst({
       where: { tripNumber: { startsWith: 'RTSEED' }, driverId: autoDriver.id, status: 'SCHEDULED' },
     });
     if (!exists) {
-      const stops = bhatapara
-        ? [
-            { seq: 0, point: bilaspur, offsetMin: 0, fareFromStart: 0 },
-            { seq: 1, point: bhatapara, offsetMin: 70, fareFromStart: 80 },
-            { seq: 2, point: raipur, offsetMin: 150, fareFromStart: 180 },
-          ]
-        : [
-            { seq: 0, point: bilaspur, offsetMin: 0, fareFromStart: 0 },
-            { seq: 1, point: raipur, offsetMin: 150, fareFromStart: 180 },
-          ];
+      const stops = [bilaspur, bhatapara, baloda, raipur].filter(Boolean).map((point, i, arr) => ({
+        seq: i,
+        point,
+        offsetMin: Math.round((150 * i) / Math.max(1, arr.length - 1)),
+        fareFromStart: Math.round((180 * i) / Math.max(1, arr.length - 1)),
+      }));
       const trip = await prisma.routeTrip.create({
         data: {
           tripNumber: `RTSEED${String(Date.now()).slice(-6)}`,
@@ -1212,809 +1446,9 @@ async function seedFixtures(catsBySlug) {
     });
   }
 
-  // ——— Schedule marketplace demo: Telibandha → Sarsiwa (bus / car / auto / bike) ———
-  const busCat = catsBySlug.bus;
-  const allPoints = await prisma.pickupPoint.findMany();
-  const telibandha = allPoints.find((p) => /telibandha/i.test(p.name)) || null;
-  const sarsiwa =
-    allPoints.find((p) => /sarsiwa/i.test(p.name)) ||
-    (await prisma.pickupPoint.create({
-      data: {
-        name: 'Sarsiwa',
-        city: 'Sarsiwa',
-        state: 'Chhattisgarh',
-        corridor: 'Raipur–Sarsiwa',
-        lat: 21.3524,
-        lng: 82.4186,
-      },
-    }));
-  const bhilai = allPoints.find((p) => /bhilai|supela/i.test(p.name)) || null;
-
-  async function ensurePartnerVehicle({
-    phone,
-    name,
-    city,
-    plate,
-    categoryId,
-    make,
-    model,
-    color,
-    seatsHint,
-    isAc,
-    seatingType,
-    operatorName,
-    lat,
-    lng,
-  }) {
-    const u = await ensureUser({ phone, name, role: 'DRIVER', city });
-    const driver = await prisma.driver.update({
-      where: { id: u.driver.id },
-      data: {
-        kycStatus: 'APPROVED',
-        kycSubmittedAt: new Date(),
-        isOnline: true,
-        currentLat: lat,
-        currentLng: lng,
-        lastLocationAt: new Date(),
-        city,
-        bankAccountName: name,
-        bankAccountNo: `9${phone.slice(-11)}`.slice(0, 12),
-        bankIfsc: 'SBIN0009999',
-      },
-    });
-    let vehicle = await prisma.vehicle.findFirst({ where: { plateNumber: plate } });
-    if (!vehicle) {
-      vehicle = await prisma.vehicle.create({
-        data: {
-          driverId: driver.id,
-          categoryId,
-          make,
-          model,
-          color,
-          plateNumber: plate,
-          year: 2022,
-          isCommercial: true,
-          isActive: true,
-          isAc,
-          seatingType,
-          operatorName,
-        },
-      });
-    } else {
-      vehicle = await prisma.vehicle.update({
-        where: { id: vehicle.id },
-        data: { isAc, seatingType, operatorName, categoryId, make, model, color, isActive: true },
-      });
-    }
-    return { driver, vehicle, seatsHint };
-  }
-
-  async function ensureScheduleTrip({
-    code,
-    driverId,
-    vehicleId,
-    seatsTotal,
-    standingTotal = 0,
-    departAt,
-    fromCity,
-    toCity,
-    stops,
-    status = 'SCHEDULED',
-    currentLat = null,
-    currentLng = null,
-    lastLocationAt = null,
-    startedAt = null,
-  }) {
-    const stopRows = stops.map((s) => ({
-      seq: s.seq,
-      pointId: s.point.id,
-      name: s.point.name,
-      city: s.point.city,
-      lat: s.point.lat,
-      lng: s.point.lng,
-      offsetMin: s.offsetMin,
-      fareFromStart: s.fareFromStart,
-      scheduledAt: new Date(departAt.getTime() + s.offsetMin * 60000),
-      departedAt: s.departedAt || null,
-      arrivedAt: s.arrivedAt || null,
-    }));
-    const existing = await prisma.routeTrip.findFirst({
-      where: { tripNumber: code },
-      include: { stops: true },
-    });
-    const liveFields = {
-      status,
-      currentLat,
-      currentLng,
-      lastLocationAt,
-      startedAt: status === 'RUNNING' ? startedAt || departAt : null,
-      completedAt: null,
-      cancelledAt: null,
-      cancelledBy: null,
-      cancelReason: null,
-    };
-    if (existing) {
-      // Roll forward seed trips so re-seed keeps today/future windows fresh
-      await prisma.routeTripStop.deleteMany({ where: { tripId: existing.id } });
-      return prisma.routeTrip.update({
-        where: { id: existing.id },
-        data: {
-          driverId,
-          vehicleId,
-          seatsTotal,
-          standingTotal,
-          departAt,
-          fromCity,
-          toCity,
-          acceptParcels: true,
-          ...liveFields,
-          stops: { create: stopRows },
-        },
-        include: { stops: true },
-      });
-    }
-    return prisma.routeTrip.create({
-      data: {
-        tripNumber: code,
-        driverId,
-        vehicleId,
-        seatsTotal,
-        standingTotal,
-        departAt,
-        fromCity,
-        toCity,
-        acceptParcels: true,
-        ...liveFields,
-        stops: { create: stopRows },
-      },
-    });
-  }
-
-  /** Interpolate a point along A→B (t in 0..1) for live GPS seed pins */
-  function lerpCoord(a, b, t) {
-    return {
-      lat: a.lat + (b.lat - a.lat) * t,
-      lng: a.lng + (b.lng - a.lng) * t,
-    };
-  }
-
-  /** Today + next N-1 days of marketplace schedule inventory */
-  const SCHEDULE_SEED_DAYS = 14;
-  const scheduleDayOffsets = Array.from({ length: SCHEDULE_SEED_DAYS }, (_, i) => i);
-
-  /** Drop previous RTS* / RTSEED* trips so re-seed always gets fresh today/future times */
-  async function wipeSeedScheduleTrips() {
-    const trips = await prisma.routeTrip.findMany({
-      where: {
-        OR: [
-          { tripNumber: { startsWith: 'RTS' } },
-          { tripNumber: { startsWith: 'RTSEED' } },
-        ],
-      },
-      select: { id: true, tripNumber: true },
-    });
-    if (!trips.length) {
-      console.log('Schedule seed wipe: no prior RTS/RTSEED trips');
-      return;
-    }
-    const ids = trips.map((t) => t.id);
-    await prisma.corridorRequest.deleteMany({ where: { tripId: { in: ids } } });
-    await prisma.routeBooking.deleteMany({ where: { tripId: { in: ids } } });
-    await prisma.routeTripStop.deleteMany({ where: { tripId: { in: ids } } });
-    await prisma.routeTrip.deleteMany({ where: { id: { in: ids } } });
-    console.log(`Schedule seed wipe: removed ${ids.length} old trips`);
-  }
-
-  await wipeSeedScheduleTrips();
-
-  if (telibandha && sarsiwa && busCat && carCat) {
-    const muskan = await ensurePartnerVehicle({
-      phone: '9811122890',
-      name: 'Muskan Travels',
-      city: 'Raipur',
-      plate: 'CG04BUS001',
-      categoryId: busCat.id,
-      make: 'Ashok Leyland',
-      model: 'Bus',
-      color: 'White',
-      seatsHint: 51,
-      isAc: true,
-      seatingType: 'SEATER',
-      operatorName: 'Muskan Travels',
-      lat: telibandha.lat,
-      lng: telibandha.lng,
-    });
-    const rajdhani = await ensurePartnerVehicle({
-      phone: '9811122891',
-      name: 'Rajdhani Travels',
-      city: 'Raipur',
-      plate: 'CG04BUS002',
-      categoryId: busCat.id,
-      make: 'Volvo',
-      model: 'B11R 2+2',
-      color: 'Cream',
-      seatsHint: 40,
-      isAc: true,
-      seatingType: 'SEATER',
-      operatorName: 'Rajdhani Travels',
-      lat: telibandha.lat,
-      lng: telibandha.lng,
-    });
-    const shivani = await ensurePartnerVehicle({
-      phone: '9811122892',
-      name: 'Shivani Travels',
-      city: 'Raipur',
-      plate: 'CG04BUS003',
-      categoryId: busCat.id,
-      make: 'Volvo',
-      model: 'Multi-Axle',
-      color: 'Blue',
-      seatsHint: 36,
-      isAc: true,
-      seatingType: 'SLEEPER',
-      operatorName: 'Shivani Travels',
-      lat: telibandha.lat,
-      lng: telibandha.lng,
-    });
-    const cabAc = await ensurePartnerVehicle({
-      phone: '9811122893',
-      name: 'Path Cab AC',
-      city: 'Raipur',
-      plate: 'CG04CAR801',
-      categoryId: carCat.id,
-      make: 'Maruti',
-      model: 'Ertiga',
-      color: 'White',
-      seatsHint: 6, // passenger seats excl. driver
-      isAc: true,
-      seatingType: 'SEATER',
-      operatorName: 'City Cab AC',
-      lat: telibandha.lat,
-      lng: telibandha.lng,
-    });
-    const cabNonAc = await ensurePartnerVehicle({
-      phone: '9811122894',
-      name: 'Path Cab NonAC',
-      city: 'Raipur',
-      plate: 'CG04CAR802',
-      categoryId: carCat.id,
-      make: 'Hyundai',
-      model: 'Aura',
-      color: 'Silver',
-      seatsHint: 5, // passenger seats excl. driver
-      isAc: false,
-      seatingType: 'SEATER',
-      operatorName: 'Economy Cab',
-      lat: telibandha.lat,
-      lng: telibandha.lng,
-    });
-    const cabEight = await ensurePartnerVehicle({
-      phone: '9811122895',
-      name: 'Path Cab XL',
-      city: 'Raipur',
-      plate: 'CG04CAR808',
-      categoryId: carCat.id,
-      make: 'Toyota',
-      model: 'Innova Crysta',
-      color: 'White',
-      seatsHint: 8, // passenger seats excl. driver
-      isAc: true,
-      seatingType: 'SEATER',
-      operatorName: 'Family Cab XL',
-      lat: telibandha.lat,
-      lng: telibandha.lng,
-    });
-
-    const day0 = new Date();
-    day0.setHours(0, 0, 0, 0);
-    const departures = [
-      { partner: muskan, hour: 6, min: 45, fare: 380, duration: 165, code: 'RTSBUS-MSK-M' },
-      { partner: muskan, hour: 13, min: 38, fare: 400, duration: 162, code: 'RTSBUS-MSK-A' },
-      { partner: muskan, hour: 20, min: 10, fare: 420, duration: 170, code: 'RTSBUS-MSK-E' },
-      { partner: rajdhani, hour: 8, min: 20, fare: 430, duration: 155, code: 'RTSBUS-RJD-M' },
-      { partner: rajdhani, hour: 14, min: 10, fare: 450, duration: 150, code: 'RTSBUS-RJD-A' },
-      { partner: rajdhani, hour: 19, min: 30, fare: 460, duration: 158, code: 'RTSBUS-RJD-E' },
-      { partner: shivani, hour: 9, min: 0, fare: 360, duration: 175, code: 'RTSBUS-SHV-M' },
-      { partner: shivani, hour: 16, min: 0, fare: 380, duration: 180, code: 'RTSBUS-SHV-A' },
-      { partner: cabAc, hour: 7, min: 15, fare: 920, duration: 135, code: 'RTSCAR-AC-M' },
-      { partner: cabAc, hour: 12, min: 30, fare: 980, duration: 140, code: 'RTSCAR-AC-A' },
-      { partner: cabAc, hour: 18, min: 45, fare: 1050, duration: 145, code: 'RTSCAR-AC-E' },
-      { partner: cabNonAc, hour: 10, min: 0, fare: 680, duration: 150, code: 'RTSCAR-NA-M' },
-      { partner: cabNonAc, hour: 15, min: 15, fare: 720, duration: 155, code: 'RTSCAR-NA-A' },
-      { partner: cabEight, hour: 11, min: 30, fare: 1280, duration: 145, code: 'RTSCAR-XL-A' },
-      { partner: cabEight, hour: 17, min: 0, fare: 1350, duration: 150, code: 'RTSCAR-XL-E' },
-      {
-        partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
-        hour: 11,
-        min: 45,
-        fare: 320,
-        duration: 170,
-        code: 'RTSAUTO-A',
-      },
-      {
-        partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
-        hour: 16,
-        min: 30,
-        fare: 340,
-        duration: 175,
-        code: 'RTSAUTO-E',
-      },
-      {
-        partner: { driver: bikeDriver, vehicle: bikeVehicle, seatsHint: 1 },
-        hour: 10,
-        min: 20,
-        fare: 250,
-        duration: 165,
-        code: 'RTSBIKE-A',
-      },
-      {
-        partner: { driver: bikeDriver, vehicle: bikeVehicle, seatsHint: 1 },
-        hour: 14,
-        min: 50,
-        fare: 260,
-        duration: 160,
-        code: 'RTSBIKE-E',
-      },
-    ];
-
-    for (const dayOffset of scheduleDayOffsets) {
-      for (const d of departures) {
-        const departAt = new Date(day0.getTime() + dayOffset * 86400000);
-        departAt.setHours(d.hour, d.min, 0, 0);
-        if (dayOffset === 0 && departAt.getTime() < Date.now() + 20 * 60000) {
-          departAt.setTime(Date.now() + (90 + d.min) * 60000);
-        }
-        // Direct stretch Telibandha → Sarsiwa (Direct badge). One via Bhilai for variety.
-        const via = d.code.includes('SHV') && bhilai;
-        const stops = via
-          ? [
-              { seq: 0, point: telibandha, offsetMin: 0, fareFromStart: 0 },
-              {
-                seq: 1,
-                point: bhilai,
-                offsetMin: Math.round(d.duration * 0.45),
-                fareFromStart: Math.round(d.fare * 0.55),
-              },
-              { seq: 2, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
-            ]
-          : [
-              { seq: 0, point: telibandha, offsetMin: 0, fareFromStart: 0 },
-              { seq: 1, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
-            ];
-        const code = `${d.code}-D${dayOffset}`;
-        await ensureScheduleTrip({
-          code,
-          driverId: d.partner.driver.id,
-          vehicleId: d.partner.vehicle.id,
-          seatsTotal: d.partner.seatsHint,
-          standingTotal: String(d.partner.vehicle.operatorName || '').toLowerCase().includes('muskan') ? 8 : 0,
-          departAt,
-          fromCity: telibandha.city,
-          toCity: sarsiwa.city,
-          stops,
-        });
-      }
-    }
-    console.log(`Schedule marketplace seed: Telibandha → Sarsiwa bus/car/auto/bike (${SCHEDULE_SEED_DAYS} days)`);
-
-    // —— Live / RUNNING shared trips (seats left + fresh GPS) for schedule results ——
-    // Keep Telibandha boardable so Live badge shows for that corridor search.
-    const nowLive = new Date();
-    const liveDefs = [
-      {
-        code: 'RTSLIVE-BUS-MSK',
-        partner: muskan,
-        seatsTotal: 51,
-        standingTotal: 8,
-        fare: 400,
-        duration: 165,
-        progress: 0.08,
-        via: Boolean(bhilai),
-      },
-      {
-        code: 'RTSLIVE-CAR-AC',
-        partner: cabAc,
-        seatsTotal: 6,
-        standingTotal: 0,
-        fare: 980,
-        duration: 140,
-        progress: 0.1,
-        via: false,
-      },
-      {
-        code: 'RTSLIVE-CAR-XL',
-        partner: cabEight,
-        seatsTotal: 8,
-        standingTotal: 0,
-        fare: 1280,
-        duration: 145,
-        progress: 0.12,
-        via: Boolean(bhilai),
-      },
-      {
-        code: 'RTSLIVE-AUTO',
-        partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
-        seatsTotal: 3,
-        standingTotal: 0,
-        fare: 360,
-        duration: 170,
-        progress: 0.07,
-        via: false,
-      },
-      {
-        code: 'RTSLIVE-BIKE',
-        partner: { driver: bikeDriver, vehicle: bikeVehicle, seatsHint: 1 },
-        seatsTotal: 1,
-        standingTotal: 0,
-        fare: 260,
-        duration: 160,
-        progress: 0.09,
-        via: false,
-      },
-    ];
-
-    for (const d of liveDefs) {
-      const departAt = new Date(nowLive.getTime() - Math.round(d.duration * d.progress) * 60000);
-      const startedAt = departAt;
-      const stops =
-        d.via && bhilai
-          ? [
-              {
-                seq: 0,
-                point: telibandha,
-                offsetMin: 0,
-                fareFromStart: 0,
-                departedAt: null,
-              },
-              {
-                seq: 1,
-                point: bhilai,
-                offsetMin: Math.round(d.duration * 0.45),
-                fareFromStart: Math.round(d.fare * 0.55),
-                departedAt: null,
-              },
-              { seq: 2, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
-            ]
-          : [
-              {
-                seq: 0,
-                point: telibandha,
-                offsetMin: 0,
-                fareFromStart: 0,
-                departedAt: null,
-              },
-              { seq: 1, point: sarsiwa, offsetMin: d.duration, fareFromStart: d.fare },
-            ];
-      const fromPt = telibandha;
-      const toPt = d.via && bhilai ? bhilai : sarsiwa;
-      const localT = Math.min(0.35, Math.max(0.04, d.progress / (d.via && bhilai ? 0.45 : 1)));
-      const pin = lerpCoord(fromPt, toPt, localT);
-      await ensureScheduleTrip({
-        code: d.code,
-        driverId: d.partner.driver.id,
-        vehicleId: d.partner.vehicle.id,
-        seatsTotal: d.seatsTotal || d.partner.seatsHint,
-        standingTotal: d.standingTotal,
-        departAt,
-        fromCity: telibandha.city,
-        toCity: sarsiwa.city,
-        stops,
-        status: 'RUNNING',
-        currentLat: pin.lat,
-        currentLng: pin.lng,
-        lastLocationAt: nowLive,
-        startedAt,
-      });
-    }
-    console.log('Live shared-seat seed: RUNNING bus/car/auto/bike with GPS on Telibandha → Sarsiwa');
-
-    // Bilaspur → Raipur corridor (bus / car / auto)
-    const bilaspurPt =
-      allPoints.find((p) => /bilaspur new bus/i.test(p.name)) ||
-      allPoints.find((p) => /bilaspur/i.test(p.name));
-    const raipurPt =
-      allPoints.find((p) => /pandri/i.test(p.name)) ||
-      allPoints.find((p) => /raipur railway/i.test(p.name)) ||
-      telibandha;
-    const bhataparaPt = allPoints.find((p) => /bhatapara/i.test(p.name)) || null;
-    const simgaPt = allPoints.find((p) => /simga/i.test(p.name)) || null;
-    const balodaPt = allPoints.find((p) => /baloda/i.test(p.name)) || null;
-    const nehruPt = allPoints.find((p) => /nehru/i.test(p.name)) || null;
-    const raipurRailPt = allPoints.find((p) => /raipur railway/i.test(p.name)) || raipurPt;
-
-    /** Bilaspur → Bhatapara → Simga → Raipur (mid-corridor board e.g. Simga → Raipur) */
-    function buildBrStops(duration, fare, { live = false } = {}) {
-      const chain = [bilaspurPt, bhataparaPt, simgaPt, raipurPt].filter(Boolean);
-      const n = chain.length;
-      const timeF =
-        n === 4 ? [0, 0.38, 0.62, 1] : n === 3 ? [0, 0.5, 1] : [0, 1];
-      const fareF =
-        n === 4 ? [0, 0.4, 0.65, 1] : n === 3 ? [0, 0.55, 1] : [0, 1];
-      return chain.map((point, i) => ({
-        seq: i,
-        point,
-        offsetMin: Math.round(duration * timeF[i]),
-        fareFromStart: Math.round(fare * fareF[i]),
-        ...(live ? { departedAt: null } : {}),
-      }));
-    }
-
-    /** Alternate corridor: Nehru Chowk / Bilaspur → Baloda Bazar → Raipur Railway */
-    function buildBalodaStops(duration, fare, { live = false } = {}) {
-      const start = nehruPt || bilaspurPt;
-      const end = raipurRailPt || raipurPt;
-      const chain = [start, balodaPt, end].filter(Boolean);
-      const n = chain.length;
-      const timeF = n === 3 ? [0, 0.48, 1] : [0, 1];
-      const fareF = n === 3 ? [0, 0.5, 1] : [0, 1];
-      return chain.map((point, i) => ({
-        seq: i,
-        point,
-        offsetMin: Math.round(duration * timeF[i]),
-        fareFromStart: Math.round(fare * fareF[i]),
-        ...(live ? { departedAt: null } : {}),
-      }));
-    }
-
-    function pinAlongBrStops(stops, progress) {
-      const pts = stops.map((s) => s.point);
-      if (pts.length < 2) return { lat: bilaspurPt.lat, lng: bilaspurPt.lng };
-      const clamped = Math.min(0.95, Math.max(0.03, progress));
-      const x = clamped * (pts.length - 1);
-      const i = Math.min(pts.length - 2, Math.floor(x));
-      return lerpCoord(pts[i], pts[i + 1], x - i);
-    }
-
-    if (bilaspurPt && raipurPt) {
-      const brDepartures = [
-        { partner: muskan, hour: 7, min: 30, fare: 280, duration: 150, code: 'RTSBR-BUS-MSK-M' },
-        { partner: muskan, hour: 13, min: 0, fare: 300, duration: 155, code: 'RTSBR-BUS-MSK-A' },
-        { partner: muskan, hour: 20, min: 15, fare: 310, duration: 160, code: 'RTSBR-BUS-MSK-E' },
-        { partner: rajdhani, hour: 9, min: 15, fare: 320, duration: 145, code: 'RTSBR-BUS-RJD-M' },
-        { partner: rajdhani, hour: 15, min: 40, fare: 340, duration: 148, code: 'RTSBR-BUS-RJD-A' },
-        { partner: shivani, hour: 11, min: 0, fare: 250, duration: 170, code: 'RTSBR-BUS-SHV-M' },
-        { partner: shivani, hour: 18, min: 0, fare: 260, duration: 165, code: 'RTSBR-BUS-SHV-E' },
-        { partner: cabAc, hour: 8, min: 0, fare: 1850, duration: 130, code: 'RTSBR-CAR-AC-M' },
-        { partner: cabAc, hour: 16, min: 20, fare: 1950, duration: 135, code: 'RTSBR-CAR-AC-E' },
-        { partner: cabNonAc, hour: 11, min: 30, fare: 1450, duration: 140, code: 'RTSBR-CAR-NA-A' },
-        { partner: cabEight, hour: 9, min: 45, fare: 2200, duration: 135, code: 'RTSBR-CAR-XL-M' },
-        { partner: cabEight, hour: 17, min: 30, fare: 2350, duration: 140, code: 'RTSBR-CAR-XL-E' },
-        {
-          partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
-          hour: 12,
-          min: 0,
-          fare: 450,
-          duration: 160,
-          code: 'RTSBR-AUTO-A',
-        },
-        {
-          partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
-          hour: 17,
-          min: 15,
-          fare: 480,
-          duration: 165,
-          code: 'RTSBR-AUTO-E',
-        },
-      ];
-
-      for (const dayOffset of scheduleDayOffsets) {
-        for (const d of brDepartures) {
-          const departAt = new Date(day0.getTime() + dayOffset * 86400000);
-          departAt.setHours(d.hour, d.min, 0, 0);
-          if (dayOffset === 0 && departAt.getTime() < Date.now() + 20 * 60000) {
-            departAt.setTime(Date.now() + (75 + d.min) * 60000);
-          }
-          const stops = buildBrStops(d.duration, d.fare);
-          await ensureScheduleTrip({
-            code: `${d.code}-D${dayOffset}`,
-            driverId: d.partner.driver.id,
-            vehicleId: d.partner.vehicle.id,
-            seatsTotal: d.partner.seatsHint,
-            standingTotal: d.code.includes('BUS-MSK') ? 10 : 0,
-            departAt,
-            fromCity: bilaspurPt.city,
-            toCity: raipurPt.city,
-            stops,
-          });
-        }
-      }
-      console.log(
-        `Schedule marketplace seed: Bilaspur → Raipur bus/car/auto via Bhatapara/Simga (${SCHEDULE_SEED_DAYS} days)`
-      );
-
-      // Alternate path: Bilaspur (Nehru) → Baloda Bazar → Raipur (so Instant Bus can compare vias)
-      if (balodaPt && (nehruPt || bilaspurPt) && (raipurRailPt || raipurPt)) {
-        const balodaDepartures = [
-          { partner: muskan, hour: 8, min: 0, fare: 290, duration: 160, code: 'RTSBB-BUS-MSK-M' },
-          { partner: muskan, hour: 16, min: 30, fare: 305, duration: 165, code: 'RTSBB-BUS-MSK-E' },
-          { partner: rajdhani, hour: 10, min: 0, fare: 330, duration: 155, code: 'RTSBB-BUS-RJD-M' },
-          { partner: shivani, hour: 14, min: 15, fare: 255, duration: 175, code: 'RTSBB-BUS-SHV-A' },
-        ];
-        for (const dayOffset of scheduleDayOffsets) {
-          for (const d of balodaDepartures) {
-            const departAt = new Date(day0.getTime() + dayOffset * 86400000);
-            departAt.setHours(d.hour, d.min, 0, 0);
-            if (dayOffset === 0 && departAt.getTime() < Date.now() + 20 * 60000) {
-              departAt.setTime(Date.now() + (80 + d.min) * 60000);
-            }
-            const stops = buildBalodaStops(d.duration, d.fare);
-            await ensureScheduleTrip({
-              code: `${d.code}-D${dayOffset}`,
-              driverId: d.partner.driver.id,
-              vehicleId: d.partner.vehicle.id,
-              seatsTotal: d.partner.seatsHint,
-              standingTotal: d.code.includes('BUS-MSK') ? 8 : 0,
-              departAt,
-              fromCity: (nehruPt || bilaspurPt).city,
-              toCity: (raipurRailPt || raipurPt).city,
-              stops,
-            });
-          }
-        }
-        console.log(
-          `Schedule marketplace seed: Bilaspur → Raipur via Baloda Bazar (${SCHEDULE_SEED_DAYS} days)`
-        );
-      }
-
-      // Live / RUNNING on Bilaspur → Bhatapara → Simga → Raipur (fresh GPS).
-      // progress ~0.08 near origin; ~0.22 approaching Bhatapara (joinable mid-stop);
-      // ~0.45 past Bhatapara toward Simga; higher = further down corridor.
-      const nowBr = new Date();
-      const brLiveDefs = [
-        {
-          code: 'RTSBRLIVE-BUS-MSK',
-          partner: muskan,
-          seatsTotal: 51,
-          standingTotal: 10,
-          fare: 300,
-          duration: 155,
-          progress: 0.08,
-        },
-        {
-          code: 'RTSBRLIVE-BUS-RJD',
-          partner: rajdhani,
-          seatsTotal: 40,
-          standingTotal: 0,
-          fare: 340,
-          duration: 148,
-          progress: 0.22,
-        },
-        {
-          code: 'RTSBRLIVE-BUS-SHV',
-          partner: shivani,
-          seatsTotal: 36,
-          standingTotal: 0,
-          fare: 260,
-          duration: 165,
-          progress: 0.45,
-        },
-        {
-          code: 'RTSBRLIVE-CAR-AC',
-          partner: cabAc,
-          seatsTotal: 6,
-          standingTotal: 0,
-          fare: 1950,
-          duration: 135,
-          progress: 0.18,
-        },
-        {
-          code: 'RTSBRLIVE-CAR-XL',
-          partner: cabEight,
-          seatsTotal: 8,
-          standingTotal: 0,
-          fare: 2350,
-          duration: 140,
-          progress: 0.4,
-        },
-        {
-          code: 'RTSBRLIVE-AUTO',
-          partner: { driver: autoDriver, vehicle: autoVehicle, seatsHint: 3 },
-          seatsTotal: 3,
-          standingTotal: 0,
-          fare: 480,
-          duration: 165,
-          progress: 0.12,
-        },
-      ];
-
-      for (const d of brLiveDefs) {
-        const departAt = new Date(nowBr.getTime() - Math.round(d.duration * d.progress) * 60000);
-        const startedAt = departAt;
-        const stops = buildBrStops(d.duration, d.fare, { live: true });
-        // Stops behind the pin: arrived + departed (closed). Current/future stays open.
-        const passed = d.progress * (stops.length - 1);
-        for (const s of stops) {
-          if (s.seq < stops.length - 1 && s.seq < passed - 0.15) {
-            const at = new Date(departAt.getTime() + s.offsetMin * 60000);
-            s.arrivedAt = at;
-            s.departedAt = new Date(at.getTime() + 3 * 60000);
-          } else if (s.seq === 0) {
-            // Trip started — standing at origin until departed
-            s.arrivedAt = startedAt;
-          }
-        }
-        const pin = pinAlongBrStops(stops, d.progress);
-        await ensureScheduleTrip({
-          code: d.code,
-          driverId: d.partner.driver.id,
-          vehicleId: d.partner.vehicle.id,
-          seatsTotal: d.seatsTotal || d.partner.seatsHint,
-          standingTotal: d.standingTotal,
-          departAt,
-          fromCity: bilaspurPt.city,
-          toCity: raipurPt.city,
-          stops,
-          status: 'RUNNING',
-          currentLat: pin.lat,
-          currentLng: pin.lng,
-          lastLocationAt: nowBr,
-          startedAt,
-        });
-      }
-      console.log('Live shared-seat seed: RUNNING bus/car/auto with GPS on Bilaspur → Raipur (via Simga)');
-
-      if (balodaPt && (nehruPt || bilaspurPt) && (raipurRailPt || raipurPt)) {
-        const balodaLive = [
-          {
-            code: 'RTSBBLIVE-BUS-MSK',
-            partner: muskan,
-            seatsTotal: 48,
-            standingTotal: 8,
-            fare: 305,
-            duration: 165,
-            progress: 0.12,
-          },
-          {
-            code: 'RTSBBLIVE-BUS-RJD',
-            partner: rajdhani,
-            seatsTotal: 40,
-            standingTotal: 0,
-            fare: 330,
-            duration: 155,
-            progress: 0.4,
-          },
-        ];
-        for (const d of balodaLive) {
-          const departAt = new Date(nowBr.getTime() - Math.round(d.duration * d.progress) * 60000);
-          const stops = buildBalodaStops(d.duration, d.fare, { live: true });
-          const passed = d.progress * (stops.length - 1);
-          for (const s of stops) {
-            if (s.seq < stops.length - 1 && s.seq < passed - 0.15) {
-              const at = new Date(departAt.getTime() + s.offsetMin * 60000);
-              s.arrivedAt = at;
-              s.departedAt = new Date(at.getTime() + 3 * 60000);
-            } else if (s.seq === 0) {
-              s.arrivedAt = departAt;
-            }
-          }
-          const pts = stops.map((s) => s.point);
-          let pin = { lat: pts[0].lat, lng: pts[0].lng };
-          if (pts.length >= 2) {
-            const x = Math.min(0.95, Math.max(0.03, d.progress)) * (pts.length - 1);
-            const i = Math.min(pts.length - 2, Math.floor(x));
-            pin = lerpCoord(pts[i], pts[i + 1], x - i);
-          }
-          await ensureScheduleTrip({
-            code: d.code,
-            driverId: d.partner.driver.id,
-            vehicleId: d.partner.vehicle.id,
-            seatsTotal: d.seatsTotal,
-            standingTotal: d.standingTotal,
-            departAt,
-            fromCity: (nehruPt || bilaspurPt).city,
-            toCity: (raipurRailPt || raipurPt).city,
-            stops,
-            status: 'RUNNING',
-            currentLat: pin.lat,
-            currentLng: pin.lng,
-            lastLocationAt: nowBr,
-            startedAt: departAt,
-          });
-        }
-        console.log('Live shared-seat seed: RUNNING buses on Bilaspur → Raipur via Baloda Bazar');
-      }
-    }
-  }
+  // Bilaspur multi-spot hail + Bilaspur → Bhatapara → Baloda Bazar → Raipur
+  // (replaces old Telibandha → Sarsiwa / Simga mock inventory)
+  await seedBilaspurDemo(prisma, { catsBySlug, ensureUser });
 
   // Refer & earn seed for Rohit (9810011223)
   {
@@ -2090,27 +1524,95 @@ async function seedFixtures(catsBySlug) {
     if (rohitWallet) {
       await prisma.wallet.update({
         where: { id: rohitWallet.id },
-        data: {
-          balance: 500 + referralPaid,
-          rideOnlyBalance: referralPaid,
-        },
+        data: { rideOnlyBalance: referralPaid },
       });
+      await seedPassengerWalletDemo(rohitWallet.id);
     }
     console.log(`  Referrals  code ${code} · seed friends for Rohit`);
+    console.log('  Wallet UI  Rohit ₹1250 + demo ledger (top-ups, rides, cashback)');
+  }
+
+  // Refer & earn seed for Ramesh Auto partner (9811122880)
+  {
+    const referralService = require('../src/services/referralService');
+    const walletService = require('../src/services/walletService');
+    const partnerCode = await referralService.ensureReferralCode(auto.id);
+    await prisma.user.update({ where: { id: auto.id }, data: { referralCode: partnerCode } }).catch(() => {});
+
+    const partnerFriends = [
+      { phone: '9811122911', name: 'Deepak Tiwari', status: 'COMPLETED', daysAgo: 5 },
+      { phone: '9811122912', name: 'Manoj Verma', status: 'PENDING', daysAgo: 7 },
+      { phone: '9811122913', name: 'Ajay Kumar', status: 'COMPLETED', daysAgo: 9 },
+      { phone: '9811122914', name: 'Sanjay Das', status: 'PENDING', daysAgo: 11 },
+      { phone: '9811122915', name: 'Ravi Patel', status: 'COMPLETED', daysAgo: 13 },
+      { phone: '9811122916', name: 'Nitin Singh', status: 'COMPLETED', daysAgo: 17 },
+    ];
+    for (const spec of partnerFriends) {
+      const friend = await ensureUser({
+        phone: spec.phone,
+        name: spec.name,
+        role: 'DRIVER',
+        city: 'Bilaspur',
+      });
+      const joined = new Date(Date.now() - spec.daysAgo * 86400000);
+      const existing = await prisma.referral.findUnique({ where: { refereeId: friend.id } });
+      if (!existing) {
+        const reward = 200;
+        let creditTxnId = null;
+        if (spec.status === 'COMPLETED') {
+          const w = await walletService.ensureWallet(auto.id);
+          const txn = await walletService.credit(
+            w.id,
+            reward,
+            'REFERRAL_CREDIT',
+            null,
+            `Referral reward · ${spec.name}`,
+            auto.driver?.id || null,
+            null,
+            { reference: `seed-partner-ref-${friend.id}`, rideOnly: false }
+          );
+          creditTxnId = txn.id;
+          await walletService.credit(
+            (await walletService.ensureWallet(friend.id)).id,
+            reward,
+            'REFERRAL_CREDIT',
+            null,
+            'Welcome referral credit',
+            friend.driver?.id || null,
+            null,
+            { reference: `seed-partner-ref-welcome-${friend.id}`, rideOnly: false }
+          );
+        }
+        await prisma.referral.create({
+          data: {
+            referrerId: auto.id,
+            refereeId: friend.id,
+            status: spec.status,
+            rewardAmount: 200,
+            createdAt: joined,
+            completedAt: spec.status === 'COMPLETED' ? new Date(joined.getTime() + 2 * 86400000) : null,
+            creditTxnId,
+          },
+        });
+      }
+    }
+    console.log(`  Partner referrals  code ${partnerCode} · seed friends for Ramesh`);
   }
 
   console.log('Fixtures:');
   console.log('  Admin      9999999999  (SUPER_ADMIN)');
   console.log('  KYC desk   9900011122  (verification permissions)');
   console.log('  Accountant 9900033344  (payouts + refunds)');
-  console.log('  Passenger  9810011223  (Rohit, ₹500 wallet + referral credits)');
+  console.log('  Passenger  9810011223  (Rohit, ₹1250 wallet + demo txns)');
   console.log('  Passenger  9810011334  (Anita, ₹200 wallet)');
-  console.log('  Partner    9811122880  (Auto, APPROVED, online Bilaspur)');
-  console.log('  Partner    9811122881  (Bike, APPROVED, online Bilaspur)');
+  console.log('  Partner    9811122880  (Auto, APPROVED, offline Bilaspur)');
+  console.log('  Partner    9811122881  (Bike, APPROVED, offline Bilaspur)');
   console.log('  Partner    9811122882  (Car, UNDER_REVIEW — Approvals queue)');
   console.log('  Partner    9811122883  (Auto, REUPLOAD_REQUIRED)');
+  console.log('  City fleet 9811122801–2833 (multi-spot Bilaspur hail — bike/auto/e-rick/car)');
+  console.log('  Corridor   Bilaspur → Bhatapara → Baloda Bazar → Raipur (bus/car/auto/bike)');
   console.log('  Bus ops    9811122890–92  (Muskan / Rajdhani / Shivani)');
-  console.log('  Cab ops    9811122893–95  (AC / Non-AC / XL 8-seater car corridor)');
+  console.log('  Cab ops    9811122893 / 2895  (AC / XL corridor)');
   console.log('  Coupons    WELCOME50, PATH10, WEEKEND25');
   console.log('  CRM data   withdrawals, complaints, SOS, live rides');
   console.log('  Heatmap    Bilaspur + Raipur demand cells (re-seed refreshes timestamps)');
@@ -2122,7 +1624,20 @@ async function main() {
     const row = await prisma.vehicleCategory.upsert({
       where: { slug: cat.slug },
       create: cat,
-      update: {},
+      update: {
+        name: cat.name,
+        description: cat.description,
+        minFare: cat.minFare,
+        perKmRate: cat.perKmRate,
+        waitFreeMin: cat.waitFreeMin,
+        waitPerMin: cat.waitPerMin,
+        outstationSlabs: cat.outstationSlabs,
+        parcelMinFare: cat.parcelMinFare,
+        parcelPerKm: cat.parcelPerKm,
+        parcelMaxKg: cat.parcelMaxKg,
+        commissionPct: cat.commissionPct,
+        sortOrder: cat.sortOrder,
+      },
     });
     catsBySlug[cat.slug] = row;
   }

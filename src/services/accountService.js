@@ -50,17 +50,32 @@ async function deleteAccount(user) {
   }
 
   await prisma.$transaction(async (tx) => {
+    // phone → null frees the number for re-registration (Postgres UNIQUE allows many nulls).
+    // Never store deleted-{uuid} — that leaks the backend id into ride history UIs.
     await tx.user.update({
       where: { id: user.id },
       data: {
-        phone: `deleted-${user.id}`,
+        phone: null,
         email: null,
         name: 'Deleted user',
         avatarUrl: null,
         fcmToken: null,
+        googleId: null,
         isActive: false,
       },
     });
+    if (user.customer) {
+      await tx.customer.update({
+        where: { id: user.customer.id },
+        data: {
+          aadhaarHash: null,
+          aadhaarLast4: null,
+          aadhaarVerifiedAt: null,
+          dob: null,
+          gender: 'UNSPECIFIED',
+        },
+      });
+    }
     if (user.driver) {
       await tx.driver.update({
         where: { id: user.driver.id },
@@ -68,12 +83,25 @@ async function deleteAccount(user) {
           isOnline: false,
           currentLat: null,
           currentLng: null,
+          lastLocationAt: null,
           bankAccountName: null,
           bankAccountNo: null,
           bankIfsc: null,
+          address: null,
+          pinCode: null,
+          dob: null,
+          gender: 'UNSPECIFIED',
+          panNumber: null,
+          panVerifiedAt: null,
+          aadhaarHash: null,
+          aadhaarLast4: null,
+          aadhaarVerifiedAt: null,
+          kycRemarks: null,
         },
       });
       await tx.driverBankAccount.deleteMany({ where: { driverId: user.driver.id } });
+      // Drop KYC file refs so deleted accounts cannot be reconstructed from docs
+      await tx.kycDocument.deleteMany({ where: { driverId: user.driver.id } });
     }
     await tx.notification.deleteMany({ where: { userId: user.id } });
     await tx.emergencyContact.deleteMany({ where: { userId: user.id } });
@@ -85,7 +113,12 @@ async function deleteAccount(user) {
     meta: { role: user.role },
   });
 
-  if (user.driver) await locationStore.removePartner(user.driver.id).catch(() => {});
+  if (user.driver) {
+    const prev = await locationStore.removePartner(user.driver.id).catch(() => null);
+    const presence = require('./partnerPresence');
+    presence.broadcastDown(prev);
+    presence.broadcastCityDelta(prev || { driverId: user.driver.id, city: user.driver.city }, 'down');
+  }
   return { deleted: true };
 }
 

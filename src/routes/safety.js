@@ -23,6 +23,14 @@ router.post('/contacts', async (req, res, next) => {
   }
 });
 
+router.patch('/contacts/:id', async (req, res, next) => {
+  try {
+    return success(res, await safetyService.updateContact(req.user, req.params.id, req.body || {}), 'Contact updated');
+  } catch (e) {
+    next(e);
+  }
+});
+
 router.delete('/contacts/:id', async (req, res, next) => {
   try {
     return success(res, await safetyService.removeContact(req.user, req.params.id), 'Contact removed');

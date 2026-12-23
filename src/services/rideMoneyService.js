@@ -53,35 +53,52 @@ async function refundRide(rideId, { amount, reason, chargePartner }, adminUserId
       ? round2(Math.min(value, Number(ride.driverEarning || 0)))
       : 0;
 
-  // Claim + passenger credit + optional partner recovery in ONE transaction
+  const claimedFirst = await prisma.ride.updateMany({
+    where: { id: ride.id, refundAmt: 0 },
+    data: { refundAmt: value, refundedAt: new Date(), refundReason: String(reason).slice(0, 300) },
+  });
+  if (claimedFirst.count === 0) throw bad('This ride was already refunded', 409);
+
+  const paidVia = String(ride.paidVia || ride.paymentMethod || '').toUpperCase();
+  const upiPaid = paidVia.includes('UPI') || String(ride.paymentMethod).toUpperCase() === 'UPI';
+  let creditPassengerWallet = !upiPaid || String(ride.paymentMethod).toUpperCase() === 'WALLET';
+  if (upiPaid && String(ride.paymentMethod).toUpperCase() !== 'CASH') {
+    const prepaid = require('./prepaidPayService');
+    const rz = await prepaid.refundRideUpi(ride, value, `Refund for ${ride.rideNumber}: ${reason}`);
+    creditPassengerWallet = Boolean(rz.fallbackWallet) || rz.refunded <= 0;
+  }
+
+  // Passenger credit + optional partner recovery in ONE transaction
   const recovered = await walletService.withLockedWallets(
     [passengerWallet.id, partnerWallet?.id],
     async (tx, locked) => {
-      const claimed = await tx.ride.updateMany({
-        where: { id: ride.id, refundAmt: 0 },
-        data: { refundAmt: value, refundedAt: new Date(), refundReason: String(reason).slice(0, 300) },
-      });
-      if (claimed.count === 0) throw bad('This ride was already refunded', 409);
-
-      await walletService.creditInTx(
-        tx,
-        passengerWallet.id,
-        value,
-        'REFUND',
-        ride.id,
-        `Refund for ${ride.rideNumber}: ${reason}`,
-        null,
-        adminUserId,
-        {
-          _locked: locked,
-          ledger: 'SUPPORT_REFUNDS',
-          notify: {
-            title: 'Refund added to your wallet',
-            body: `₹${value} refunded for ride ${ride.rideNumber}.`,
-            data: { type: 'WALLET', rideId: ride.id },
-          },
-        }
-      );
+      if (creditPassengerWallet) {
+        await walletService.creditInTx(
+          tx,
+          passengerWallet.id,
+          value,
+          'REFUND',
+          ride.id,
+          `Refund for ${ride.rideNumber}: ${reason}`,
+          null,
+          adminUserId,
+          {
+            _locked: locked,
+            ledger: 'SUPPORT_REFUNDS',
+            notify: {
+              title: 'Refund added to your wallet',
+              body: `₹${value} refunded for ride ${ride.rideNumber}.`,
+              data: {
+                type: 'WALLET',
+                rideId: ride.id,
+                i18nTitleKey: 'notify.wallet.refund.title',
+                i18nBodyKey: 'notify.wallet.refund.body',
+                i18nVars: { amount: value, rideNumber: ride.rideNumber },
+              },
+            },
+          }
+        );
+      }
 
       if (recoveredWanted > 0 && partnerWallet) {
         await walletService.debitInTx(

@@ -1,11 +1,11 @@
 /**
- * Other-city safety selfies (not city rides).
+ * Car safety selfies.
  *
- * Instant MULTI_CITY rides: both passenger + partner before Start trip.
+ * Instant city + other-city rides: both passenger + partner after OTP, before Start.
  * Scheduled corridor / route trips: partner selfie before Start; each passenger
  * selfie before their board.
  *
- * Required only for car / auto (allow-list). Bike, e-rickshaw, bus never.
+ * Required only for car / taxi / cab. Bike, scooter, auto, e-rickshaw, bus never.
  *
  * Privacy: images never returned as shareable URLs; purged when the trip ends.
  */
@@ -13,11 +13,15 @@ const prisma = require('../config/db');
 const settingsService = require('./settingsService');
 const storage = require('./storageService');
 const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
+const { appError } = require('../lib/i18n');
 
-const bad = (message, status = 400) => Object.assign(new Error(message), { status });
+const bad = (message, status = 400, code = null) => {
+  if (code) return appError(code, status, null, message);
+  return Object.assign(new Error(message), { status });
+};
 const OPEN_FOR_SELFIE = ['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED'];
-const DEFAULT_ALLOW = ['car', 'auto', 'taxi', 'cab'];
-const DEFAULT_EXCLUDE = ['bus', 'bike', 'e-rick', 'erick', 'erickshaw'];
+const DEFAULT_EXCLUDE = ['bus', 'bike', 'scooter', 'auto', 'e-rick', 'erick', 'erickshaw', 'rickshaw'];
+const CAR_SLUGS = new Set(['car', 'taxi', 'cab']);
 
 function categorySlugOf(entity) {
   return String(
@@ -32,12 +36,6 @@ async function safetyCfg() {
   return settingsService.get('safety');
 }
 
-function allowSlugs(safety) {
-  const list = safety?.multiCitySelfieAllowSlugs;
-  if (Array.isArray(list) && list.length) return list.map((s) => String(s).toLowerCase());
-  return DEFAULT_ALLOW;
-}
-
 function excludedSlugs(safety) {
   return (safety?.multiCitySelfieExcludeSlugs || DEFAULT_EXCLUDE).map((s) => String(s).toLowerCase());
 }
@@ -45,23 +43,26 @@ function excludedSlugs(safety) {
 function categoryAllowsSelfie(entity, safety) {
   const slug = categorySlugOf(entity);
   if (!slug) return false;
-  if (excludedSlugs(safety).includes(slug)) return false;
-  return allowSlugs(safety).includes(slug);
+  if (DEFAULT_EXCLUDE.includes(slug) || excludedSlugs(safety).includes(slug)) return false;
+  return CAR_SLUGS.has(slug);
 }
 
-/** Setting still named multiCity* for backwards compat — means other-city personal/shared */
+/** Setting still named multiCity* for backwards compat — means car safety selfie on/off */
 function otherCitySelfieEnabled(safety) {
   return safety?.multiCitySelfieRequired !== false;
 }
 
-/** Instant MULTI_CITY ride (not CITY_RIDE / PARCEL) — car/auto only */
+/** Instant city / multi-city car ride (not PARCEL) */
 function isRequired(ride, safety) {
-  if (!ride || ride.type !== 'MULTI_CITY') return false;
+  if (!ride) return false;
+  const type = String(ride.type || '').toUpperCase();
+  if (type === 'PARCEL') return false;
+  if (!['CITY_RIDE', 'MULTI_CITY'].includes(type)) return false;
   if (!otherCitySelfieEnabled(safety)) return false;
   return categoryAllowsSelfie(ride, safety);
 }
 
-/** Scheduled other-city route trip — car/auto only */
+/** Scheduled route trip — car only */
 function isRouteTripRequired(trip, safety) {
   if (!trip) return false;
   if (!otherCitySelfieEnabled(safety)) return false;
@@ -119,10 +120,22 @@ async function assertCanStart(ride) {
   const g = gate(ride, safety);
   if (!g.required) return g;
   if (!g.passengerReady && !g.partnerReady) {
-    throw bad('Other-city trips need a safety selfie from both of you before starting', 409);
+    throw bad(
+      'Car trips need a safety selfie from both of you before starting',
+      409,
+      'BOTH_SELFIES_REQUIRED'
+    );
   }
-  if (!g.passengerReady) throw bad('Waiting for the passenger’s safety selfie before the trip can start', 409);
-  if (!g.partnerReady) throw bad('Take your safety selfie before starting the trip', 409);
+  if (!g.passengerReady) {
+    throw bad(
+      'Waiting for the passenger’s safety selfie before the trip can start',
+      409,
+      'PASSENGER_SELFIE_REQUIRED'
+    );
+  }
+  if (!g.partnerReady) {
+    throw bad('Take your safety selfie before starting the trip', 409, 'PARTNER_SELFIE_REQUIRED');
+  }
   return g;
 }
 
@@ -130,7 +143,13 @@ async function assertRouteTripCanStart(trip) {
   const safety = await safetyCfg();
   const g = routeGate(trip, null, safety);
   if (!g.required) return g;
-  if (!g.partnerReady) throw bad('Take your safety selfie before starting this other-city trip', 409);
+  if (!g.partnerReady) {
+    throw bad(
+      'Take your safety selfie before starting this car trip',
+      409,
+      'PARTNER_SELFIE_REQUIRED'
+    );
+  }
   return g;
 }
 
@@ -138,8 +157,20 @@ async function assertRouteBookingCanBoard(trip, booking) {
   const safety = await safetyCfg();
   const g = routeGate(trip, booking, safety);
   if (!g.required || !g.passengerNeeded) return g;
-  if (!g.partnerReady) throw bad('Partner must complete their safety selfie before boarding', 409);
-  if (!g.passengerReady) throw bad('Passenger must take a safety selfie before boarding', 409);
+  if (!g.partnerReady) {
+    throw bad(
+      'Partner must complete their safety selfie before boarding',
+      409,
+      'PARTNER_SELFIE_REQUIRED'
+    );
+  }
+  if (!g.passengerReady) {
+    throw bad(
+      'Passenger must take a safety selfie before boarding',
+      409,
+      'PASSENGER_SELFIE_REQUIRED'
+    );
+  }
   return g;
 }
 
@@ -203,7 +234,7 @@ async function submitRouteTripPartner(user, tripId, { fileUrl } = {}) {
 
   const safety = await safetyCfg();
   if (!isRouteTripRequired(trip, safety)) {
-    throw bad('Safety selfies are not required for this trip (city rides and bus are excluded)', 409);
+    throw bad('Safety selfies are not required for this trip (only car trips need them)', 409);
   }
 
   const previous = trip.partnerSelfieUrl;
@@ -241,7 +272,7 @@ async function submitRouteBookingPassenger(user, bookingId, { fileUrl } = {}) {
 
   const safety = await safetyCfg();
   if (!isRouteTripRequired(booking.trip, safety)) {
-    throw bad('Safety selfies are not required for this trip (city rides and bus are excluded)', 409);
+    throw bad('Safety selfies are not required for this trip (only car trips need them)', 409);
   }
 
   const previous = booking.passengerSelfieUrl;

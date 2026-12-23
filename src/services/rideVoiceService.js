@@ -1,5 +1,5 @@
 /**
- * In-trip voice recording — car / auto only, while the ride is IN_PROGRESS.
+ * In-trip voice recording — car only, while the ride is IN_PROGRESS.
  * Both passenger and partner may attach short clips (opaque RIDE_VOICE uploads).
  * Clips are purged when the ride completes or is cancelled (see maintenance).
  */
@@ -8,7 +8,8 @@ const settingsService = require('./settingsService');
 const storage = require('./storageService');
 
 const bad = (message, status = 400) => Object.assign(new Error(message), { status });
-const DEFAULT_ALLOW = ['car', 'auto', 'taxi', 'cab'];
+const DEFAULT_ALLOW = ['car', 'taxi', 'cab'];
+const CAR_SLUGS = new Set(['car', 'taxi', 'cab']);
 
 function slugOf(ride) {
   return String(ride?.category?.slug || ride?.vehicle?.category?.slug || '').toLowerCase();
@@ -24,7 +25,9 @@ function voiceAllowed(ride, safety) {
   const allow = Array.isArray(safety?.voiceRecordingAllowSlugs) && safety.voiceRecordingAllowSlugs.length
     ? safety.voiceRecordingAllowSlugs.map((s) => String(s).toLowerCase())
     : DEFAULT_ALLOW;
-  return allow.includes(slugOf(ride));
+  const slug = slugOf(ride);
+  if (!CAR_SLUGS.has(slug)) return false;
+  return allow.some((s) => CAR_SLUGS.has(s));
 }
 
 function gate(ride, safety) {
@@ -76,7 +79,7 @@ async function addClip(user, rideId, { fileUrl, durationSec, startedAt, endedAt 
   const role = assertParty(user, ride);
   const safety = await safetyCfg();
   if (!voiceAllowed(ride, safety)) {
-    throw bad('Voice recording is only available on car / auto trips while travelling', 403);
+    throw bad('Voice recording is only available on car trips while travelling', 403);
   }
   if (!fileUrl || !storage.isOwnedReference(fileUrl, { purpose: 'RIDE_VOICE', ownerId: user.id })) {
     throw bad('Upload the clip first, then submit the file reference');

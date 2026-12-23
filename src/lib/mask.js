@@ -1,7 +1,10 @@
+const { isDeletedPhone, isUuid } = require('./presentPublic');
+
 const PHONE_KEYS = new Set(['phone', 'receiverPhone', 'driverPhone', 'customerPhone']);
 
 function maskPhone(value) {
   const s = String(value || '');
+  if (isDeletedPhone(s) || isUuid(s)) return null;
   const digits = s.replace(/\D/g, '');
   if (digits.length < 6) return s;
   return `${digits.slice(0, 2)}${'X'.repeat(digits.length - 4)}${digits.slice(-2)}`;

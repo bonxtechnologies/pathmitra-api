@@ -65,6 +65,10 @@ enum WalletTxnType {
   COMMISSION_WAIVER
   /// Referral reward — ride-only (not withdrawable)
   REFERRAL_CREDIT
+  /// Passenger cancel / no-show fee
+  CANCEL_FEE
+  /// Partner reliability penalty (repeat no-shows)
+  RELIABILITY_PENALTY
 }
 
 enum ReferralStatus {
@@ -95,15 +99,20 @@ enum ComplaintStatus {
 
 model User {
   id           String    @id @default(uuid())
-  phone        String    @unique
+  /// Optional until Google-only signup links a mobile on profile setup
+  phone        String?   @unique
   email        String?   @unique
   name         String?
+  /// Google account subject (`sub`) — used for one-tap sign-in
+  googleId     String?   @unique
   role         Role      @default(CUSTOMER)
   isActive     Boolean   @default(true)
   avatarUrl    String?
   fcmToken     String?
   /// Short public invite code (e.g. ABCD1234) for refer-and-earn
   referralCode String?   @unique
+  /// Razorpay customer id — enables saved cards on Standard Checkout
+  razorpayCustomerId String? @unique
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
@@ -119,8 +128,10 @@ model User {
   deviceSessions DeviceSession[]
   incidents    Incident[]  @relation("IncidentRaisedBy")
   emergencyContacts EmergencyContact[]
+  savedPlaces       SavedPlace[]
   referralsMade     Referral[] @relation("ReferralsMade")
   referralsReceived Referral[] @relation("ReferralsReceived")
+  rideMessages      RideMessage[]
 }
 
 // ---------- Money integrity ----------
@@ -229,16 +240,34 @@ model OtpCode {
 }
 
 model Customer {
-  id        String   @id @default(uuid())
-  userId    String   @unique
-  city      String?
-  gender    Gender   @default(UNSPECIFIED)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  user      User     @relation(fields: [userId], references: [id])
-  rides     Ride[]   @relation("CustomerRides")
-  ratings   Rating[]
-  routeBookings RouteBooking[]
+  id               String    @id @default(uuid())
+  userId           String    @unique
+  city             String?
+  gender           Gender    @default(UNSPECIFIED)
+  /// Date of birth (passenger edit profile)
+  dob              DateTime?
+  /// HMAC of full Aadhaar (never return raw number to clients)
+  aadhaarHash      String?   @unique
+  /// Last 4 digits for display (XXXX-XXXX-1234)
+  aadhaarLast4     String?
+  /// Set when passenger completes Aadhaar OTP verify
+  aadhaarVerifiedAt DateTime?
+  /// Ride preference: SMS trip updates
+  smsUpdates       Boolean   @default(true)
+  /// Ride preference: push notifications for rides
+  pushUpdates      Boolean   @default(true)
+  /// Ride preference: share live trip status with emergency contacts
+  shareTripStatus  Boolean   @default(true)
+  /// Preferred app locale (en / hi); optional cross-device sync
+  locale           String?
+  /// Fake-book / no-show strikes (soft trust score)
+  reliabilityStrikes Int     @default(0)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  user             User      @relation(fields: [userId], references: [id])
+  rides            Ride[]    @relation("CustomerRides")
+  ratings          Rating[]
+  routeBookings    RouteBooking[]
   corridorIntents  CorridorIntent[]
   corridorRequests CorridorRequest[]
 }
@@ -256,8 +285,38 @@ model Driver {
   bankAccountNo   String?
   bankIfsc        String?
   city            String?
+  /// Registration personal details (Select City → hub → Personal Details)
+  gender          Gender    @default(UNSPECIFIED)
+  dob             DateTime?
+  address         String?
+  pinCode         String?
+  /// PAN (stored uppercase; shown masked in app)
+  panNumber       String?
+  /// Set when partner completes PAN OTP verify during registration
+  panVerifiedAt   DateTime?
+  /// HMAC of full Aadhaar (never return raw number to clients)
+  aadhaarHash     String?   @unique
+  /// Last 4 digits for display
+  aadhaarLast4    String?
+  /// Set when partner completes Aadhaar OTP verify during registration
+  aadhaarVerifiedAt DateTime?
   /// Last time the partner submitted KYC for review (for turnaround reports)
   kycSubmittedAt  DateTime?
+  /// Accept → ghost / no-show strikes; block online after threshold
+  reliabilityStrikes Int      @default(0)
+  reliabilityBlockedUntil DateTime?
+  /// Whole-vehicle / charter: passenger may negotiate the listed day-hire price.
+  fareNegotiable  Boolean   @default(true)
+  /// Offer types the partner wants to receive (city hail / parcels)
+  acceptLocalRides     Boolean @default(true)
+  /// Corridor / scheduled seat asks
+  acceptScheduledRides Boolean @default(true)
+  /// MULTI_CITY / intercity hail
+  acceptIntercityRides Boolean @default(false)
+  /// Play a sound when a new offer arrives
+  requestSound         Boolean @default(true)
+  /// Prefer voice turn-by-turn when navigating
+  voiceNavigation      Boolean @default(true)
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
   user            User      @relation(fields: [userId], references: [id])
@@ -274,6 +333,7 @@ model Driver {
   @@index([isOnline, kycStatus])
   @@index([currentLat, currentLng])
   @@index([city])
+  @@index([reliabilityBlockedUntil])
 }
 
 /// Payout accounts. Holder name always equals the driver's registered (govt ID) name.
@@ -366,6 +426,8 @@ model VehicleCategory {
   outstationSlabs  Json      @default("[]")
   parcelMinFare    Float     @default(0)
   parcelPerKm      Float     @default(0)
+  /// Max parcel weight (kg) this category may carry on city hail
+  parcelMaxKg      Float     @default(20)
   commissionPct    Float     @default(0)
   isActive         Boolean   @default(true)
   sortOrder        Int       @default(0)
@@ -387,6 +449,10 @@ model Vehicle {
   year         Int?
   photoUrls    String[]        @default([])
   isActive     Boolean         @default(true)
+  /// Passenger seats for city hail (null = bus / unlimited display)
+  seats        Int?
+  /// PETROL | DIESEL | CNG | ELECTRIC | HYBRID | OTHER
+  fuelType     String?
   /// Commercial (yellow plate) permit verified by admin
   isCommercial Boolean         @default(false)
   /// null = not applicable (bike / auto). true/false for bus & car listings.
@@ -395,6 +461,10 @@ model Vehicle {
   seatingType  String?
   /// Agency / fleet brand shown on schedule results (e.g. Muskan Travels)
   operatorName String?
+  /// Post-KYC Vehicle Registration wizard (bus/car): steps + form data
+  fleetProfile Json?
+  /// True when partner finished Vehicle Registration hub
+  fleetSetupComplete Boolean @default(false)
   createdAt    DateTime        @default(now())
   updatedAt    DateTime        @updatedAt
   driver       Driver          @relation(fields: [driverId], references: [id])
@@ -440,7 +510,13 @@ model Ride {
   toCity          String?
   parcelDesc      String?
   parcelWeightKg  Float?
+  receiverName    String?
+  receiverPhone   String?
+  /// Optional house / building note appended to drop context
+  dropLandmark    String?
   estimatedFare   Float?
+  /// Extra ₹ passenger adds while searching for higher partner acceptance (folded into estimatedFare)
+  tipAmt          Float      @default(0)
   finalFare       Float?
   distanceKm      Float?
   durationMin     Float?
@@ -468,8 +544,14 @@ model Ride {
   paidVia         String?
   cancelledBy     String?
   cancelReason    String?
+  /// PASSENGER | PARTNER | SYSTEM — who caused the cancel (fee / strike)
+  cancelFault     String?
+  /// Fee charged (or attempted) on cancel / no-show
+  cancelFeeAmt    Float      @default(0)
   requestedAt     DateTime   @default(now())
   assignedAt      DateTime?
+  /// Partner tapped Going / DRIVER_ARRIVING (timed response clock)
+  enRouteAt       DateTime?
   arrivedAt       DateTime?
   startedAt       DateTime?
   completedAt     DateTime?
@@ -481,6 +563,8 @@ model Ride {
   partnerSelfieAt    DateTime?
   /// Set once when the assigned partner comes within rides.approachNotifyKm of pickup (passenger push).
   partnerNearNotifiedAt DateTime?
+  /// 4-digit OTP shown to the passenger; partner must enter it to start the trip
+  startPin        String?
   /// Dispatch shard: H3 resolution-4 cell of the pickup (~city sized). One dispatch loop per zone at a time.
   dispatchZone    String?
   createdAt       DateTime   @default(now())
@@ -492,8 +576,10 @@ model Ride {
   category        VehicleCategory  @relation(fields: [categoryId], references: [id])
   locations       RideLocation[]
   voiceClips      RideVoiceClip[]
+  messages        RideMessage[]
   rating          Rating?
   complaints      Complaint[]
+  trackLinks      ParcelTrackLink[]
 
   @@index([status, createdAt])
   @@index([status, categoryId])
@@ -503,6 +589,50 @@ model Ride {
   @@index([customerId, status])
   @@index([driverId, createdAt])
   @@index([driverId, status])
+}
+
+/// Opaque share link for parcel live tracking (web + app). Raw token never stored — only SHA-256 hash.
+model ParcelTrackLink {
+  id             String    @id @default(uuid())
+  /// SHA-256 hex of the secret token
+  tokenHash      String    @unique
+  /// First 8 chars of token (support / revoke lookup without the secret)
+  tokenPrefix    String
+  rideId         String?
+  routeBookingId String?
+  createdById    String
+  /// Snapshot of receiver phone (for optional last-4 verify)
+  receiverPhone  String?
+  expiresAt      DateTime
+  revokedAt      DateTime?
+  lastAccessAt   DateTime?
+  accessCount    Int       @default(0)
+  createdAt      DateTime  @default(now())
+  ride           Ride?         @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  routeBooking   RouteBooking? @relation(fields: [routeBookingId], references: [id], onDelete: Cascade)
+
+  @@index([rideId, revokedAt])
+  @@index([routeBookingId, revokedAt])
+  @@index([tokenPrefix])
+  @@index([expiresAt])
+}
+
+/// In-ride passenger ↔ partner chat (text + optional image)
+model RideMessage {
+  id        String    @id @default(uuid())
+  rideId    String
+  senderId  String
+  /// CUSTOMER | DRIVER
+  role      String
+  text      String?
+  imageUrl  String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  ride      Ride      @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  sender    User      @relation(fields: [senderId], references: [id])
+
+  @@index([rideId, createdAt])
+  @@index([senderId, createdAt])
 }
 
 /// Partitioned by month on recordedAt (raw SQL migration 20261103010000); the primary key includes it
@@ -632,6 +762,10 @@ model Payment {
   razorpaySignature String?
   purpose         String
   referenceId     String?
+  /// Checkout extras (route book draft, joinWaitlist, intended status)
+  payload         Json?
+  /// Sum of Razorpay refunds already sent for this payment
+  refundedAmount  Float         @default(0)
   /// Dynamic UPI QR (purpose RIDE_PAYMENT)
   razorpayQrId    String?
   qrImageUrl      String?
@@ -747,14 +881,39 @@ enum IncidentStatus {
 }
 
 model EmergencyContact {
-  id        String   @id @default(uuid())
-  userId    String
-  name      String
-  phone     String
-  createdAt DateTime @default(now())
-  user      User     @relation(fields: [userId], references: [id])
+  id               String   @id @default(uuid())
+  userId           String
+  name             String
+  phone            String
+  /// When true, this contact gets SOS / live trip-update alerts
+  shareTripUpdates Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  user             User     @relation(fields: [userId], references: [id])
 
   @@unique([userId, phone])
+}
+
+/// Passenger saved places (Home / Work / custom) for fast booking
+model SavedPlace {
+  id        String   @id @default(uuid())
+  userId    String
+  /// HOME | WORK | PG | COLLEGE | GYM | OTHER
+  type      String
+  label     String
+  /// Short place title from autocomplete (shown above address in UI)
+  name      String?
+  icon      String?
+  address   String
+  lat       Float
+  lng       Float
+  placeId   String?
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, sortOrder])
+  @@index([userId, type])
 }
 
 /// SOS raised from an app. `snapshot` freezes who/what/where at the moment SOS was pressed.
@@ -822,6 +981,8 @@ enum RouteTripStatus {
 }
 
 enum RouteBookingStatus {
+  /// UPI prepaid started; inventory is not locked until Razorpay capture
+  PENDING_PAYMENT
   CONFIRMED
   WAITLIST
   BOARDED
@@ -846,6 +1007,29 @@ model PickupPoint {
 
   @@index([city])
   @@index([isActive])
+}
+
+/// Shared corridor path (stops + road line) — any partner can load and customize
+model RoutePathTemplate {
+  id         String   @id @default(uuid())
+  /// Optional display code e.g. R01
+  code       String?
+  fromCity   String
+  toCity     String
+  /// Normalized "from|to" for unique corridor lookup
+  key        String   @unique
+  distanceKm Float?
+  etaMin     Int?
+  polyline   String?  @db.Text
+  viaLabel   String?
+  /// [{ name, city, lat, lng, pointId, time, boarding, dropping, ... }]
+  stops      Json
+  usageCount Int      @default(1)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([fromCity, toCity])
+  @@index([code])
 }
 
 /// Repeating trip template; trips for the coming days are created from it
@@ -896,9 +1080,15 @@ model RouteTrip {
   /// Minutes behind schedule, from the last stop the partner departed
   delayMin         Int             @default(0)
   delayNotifiedMin Int             @default(0)
+  /// Housekeeping: partner start reminder sent (T−partnerStartRemindMin)
+  partnerStartRemindedAt DateTime?
+  /// Housekeeping: passenger late-start notify sent (T+lateStartNotifyMin while still SCHEDULED)
+  lateStartNotifiedAt    DateTime?
   currentLat       Float?
   currentLng       Float?
   lastLocationAt   DateTime?
+  /// Encoded road polyline for hitch matching (1 km lateral distance)
+  routePolyline    String?         @db.Text
   /// Other-city (non-bus) partner safety selfie — required before Start trip
   partnerSelfieUrl String?
   partnerSelfieAt  DateTime?
@@ -969,12 +1159,19 @@ model RouteBooking {
   source         String             @default("APP")
   /// SHARED = pay per seat | WHOLE_VEHICLE = pay for all seats on stretch; party size in `seats`, empties stay fillable by partner
   bookingMode    String             @default("SHARED")
+  /// Instant home charter: hold full capacity (`seats` = seatsTotal). Corridor WHOLE_VEHICLE keeps empties fillable.
+  charterExclusive Boolean          @default(false)
+  /// Passenger requested return on the same vehicle (fare ×2 at book time).
+  roundTrip      Boolean            @default(false)
   /// SEAT (default) | STANDING (bus only — travel without reserved seat)
   accommodation  String             @default("SEAT")
   fromSeq        Int
   toSeq          Int
   seats          Int                @default(1)
   fare           Float
+  /// Coupon applied at book time (same Coupon codes as city rides)
+  couponCode     String?
+  discountAmt    Float              @default(0)
   commissionPct  Float              @default(0)
   status         RouteBookingStatus @default(CONFIRMED)
   boardingOtp    String?
@@ -986,6 +1183,8 @@ model RouteBooking {
   paymentMethod  String             @default("WALLET")
   /// HELD → RELEASED (to partner) or REFUNDED
   paymentStatus  String             @default("HELD")
+  /// Razorpay pay_… when this booking was prepaid by UPI/card (not partner collect QR)
+  razorpayPaymentId String?
   refundAmt      Float?
   /// Set once when the vehicle comes within approachNotifyKm of this passenger’s pickup
   approachNotifiedAt DateTime?
@@ -997,10 +1196,14 @@ model RouteBooking {
   cancelledAt    DateTime?
   cancelledBy    String?
   cancelReason   String?
+  /// Passenger rating after trip (1–5) — same Success screen as city rides
+  passengerRating Int?
+  passengerReview String?
   createdAt      DateTime           @default(now())
   updatedAt      DateTime           @updatedAt
   trip           RouteTrip          @relation(fields: [tripId], references: [id])
   customer       Customer?          @relation(fields: [customerId], references: [id])
+  trackLinks     ParcelTrackLink[]
 
   @@index([tripId, status])
   @@index([tripId, accommodation, status])
@@ -1073,6 +1276,8 @@ model CorridorRequest {
   /// Agreed fare (≤ system × (1 + maxAskMarkupPct))
   askFare       Float
   paymentMethod String                @default("WALLET")
+  /// Set after prepaid UPI capture; inventory still locks on accept
+  razorpayPaymentId String?
   pickupLat     Float?
   pickupLng     Float?
   pickupLabel   String?

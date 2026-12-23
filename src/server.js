@@ -6,6 +6,8 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const http = require('http');
 const crypto = require('crypto');
+const path = require('path');
+const fs = require('fs');
 const config = require('./config');
 const { validateEnv } = require('./config/validateEnv');
 const { errorHandler } = require('./middleware/errorHandler');
@@ -44,6 +46,7 @@ app.use((req, res, next) => {
   res.setHeader('X-Request-Id', req.id);
   next();
 });
+app.use(require('./middleware/locale').attachLocale);
 app.use(metrics.middleware);
 app.use(tracing.tagRequest);
 
@@ -85,6 +88,8 @@ const runsBackground = () => config.role === 'all' || config.role === 'worker';
 // Raw body for HMAC — must be before express.json(); only on API roles
 if (servesHttpApi()) {
   app.post('/api/payments/razorpay/webhook', express.raw({ type: 'application/json', limit: '1mb' }), razorpayWebhook);
+  // Local disk PUT must read binary before express.json() touches the stream
+  app.put('/api/uploads/local', express.raw({ type: () => true, limit: config.aws.maxUploadBytes }));
 }
 
 app.use(express.json({ limit: '2mb' }));
@@ -155,26 +160,91 @@ if (servesHttpApi()) {
   app.use('/api/places', placesRoutes);
   app.use('/api/routes', require('./routes/routes'));
   app.use('/api/uploads', uploadRoutes);
+  // FCM-fetchable promo banners (no auth) — only notify_image/* keys
+  app.use('/api/public/notify-images', require('./routes/publicNotifyImages'));
+  app.use('/api/public/parcel-track', require('./routes/publicParcelTrack'));
   app.use('/api/payments', paymentRoutes);
   app.use('/api/route-trips', routeTripRoutes);
   app.use('/api/corridor', corridorRoutes);
   app.use('/api/safety', safetyRoutes);
+  app.use('/api/calls', require('./routes/calls'));
+  app.use('/api/saved-places', require('./routes/savedPlaces'));
   app.use('/api/referrals', require('./routes/referrals'));
-  // Render demo only — never mounted in production
-  if (!config.isProd && process.env.NODE_ENV !== 'production') {
-    app.use('/api/dev', require('./routes/devSeed'));
-  }
   app.use('/api', miscRoutes);
-  app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'Not found' }));
+  app.use('/api', (req, res) =>
+    res.status(404).json({ success: false, message: 'Not found', code: 'NOT_FOUND' })
+  );
 } else {
   app.use('/api', (req, res) =>
     res.status(404).json({
       success: false,
       message: `This process (APP_ROLE=${config.role}) does not serve the HTTP API`,
+      code: 'NOT_FOUND',
     })
   );
 }
 app.use(errorHandler);
+
+/** Universal / App Links verification files (replace TEAMID / SHA256 fingerprints in deploy) */
+app.get('/.well-known/apple-app-site-association', (req, res) => {
+  res.type('application/json');
+  res.set('Cache-Control', 'public, max-age=3600');
+  res.sendFile(path.join(__dirname, '../public/.well-known/apple-app-site-association'));
+});
+app.get('/.well-known/assetlinks.json', (req, res) => {
+  res.type('application/json');
+  res.set('Cache-Control', 'public, max-age=3600');
+  res.sendFile(path.join(__dirname, '../public/.well-known/assetlinks.json'));
+});
+
+/** Same book_* vehicle PNGs as passenger app — used by parcel track web page */
+app.use(
+  '/vehicles',
+  express.static(path.join(__dirname, '../public/vehicles'), {
+    maxAge: config.isProd ? '7d' : 0,
+    fallthrough: false,
+  })
+);
+
+/** One-screen mobile web track page — same HTTPS URL opens the app via Universal / App Links when installed */
+const parcelTrackHtmlPath = path.join(__dirname, '../public/parcel-track.html');
+let parcelTrackHtmlCache = null;
+function parcelTrackHtml() {
+  if (!parcelTrackHtmlCache || !config.isProd) {
+    parcelTrackHtmlCache = fs.readFileSync(parcelTrackHtmlPath, 'utf8');
+  }
+  return parcelTrackHtmlCache;
+}
+function sendParcelTrackPage(res, token, status = 200) {
+  const safe = String(token || '')
+    .replace(/[^A-Za-z0-9_-]/g, '')
+    .slice(0, 64);
+  const html = parcelTrackHtml().replace(
+    '</head>',
+    `<script>window.__PM_TRACK_TOKEN__=${JSON.stringify(safe)};window.__PM_TRACK_API__="/api/public/parcel-track";</script></head>`
+  );
+  res.status(status).set({
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy':
+      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: https:; frame-src https://www.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'none'",
+  });
+  return res.send(html);
+}
+
+app.get('/p/:token', (req, res) => {
+  const token = String(req.params.token || '').trim();
+  // Always serve the themed mobile page — invalid tokens show branded empty state in-page
+  if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) {
+    return sendParcelTrackPage(res, '', 404);
+  }
+  return sendParcelTrackPage(res, token, 200);
+});
+
+/** Soft landing when /p is opened without a token */
+app.get('/p', (req, res) => sendParcelTrackPage(res, '', 404));
 
 let shuttingDown = false;
 

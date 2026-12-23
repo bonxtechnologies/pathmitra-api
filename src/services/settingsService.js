@@ -5,6 +5,8 @@ const prisma = require('../config/db');
 const config = require('../config');
 const cache = require('../lib/cache');
 const siteContentDefaults = require('../lib/siteContentDefaults');
+const { partnerRewardsDefaults } = require('../lib/partnerRewardsDefaults');
+const { incentiveDefaults } = require('../lib/incentiveDefaults');
 
 const DEFAULTS = {
   /** Landing + apps marketing copy (legal / static chrome stays in clients) */
@@ -44,6 +46,19 @@ const DEFAULTS = {
     allowPrivateVehicles: true,
     /** Corridor match: partner ask fare ≤ system stretch × (1 + this) */
     maxAskMarkupPct: 0.1,
+    /** Corridor match: ask fare ≥ system stretch × this (blocks ₹1 underpay) */
+    minAskFloorPct: 1,
+    /** Hitch radius to trip road polyline (Home Where-to / Instant live) — km */
+    hitchRadiusKm: 1,
+    /**
+     * Minutes before departAt when Start is allowed (0 = only at/after departAt).
+     * Reminder popup/push always fire at/after depart — not early.
+     */
+    startWindowMin: 0,
+    /** Car: extra fee when pickup is off stop but within hitchRadiusKm of polyline */
+    carPickupSurcharge: 20,
+    /** When bus seatsLeft=0, allow standing even if standingTotal was 0 */
+    standingWhenSeatsEmpty: true,
     /** Bike / Auto / E-Rick may use a map pin within this radius of a stop */
     flexiblePinRadiusKm: 3,
     /** Category slugs allowed to use flexible pins (Car/Bus stay on fixed points) */
@@ -56,8 +71,16 @@ const DEFAULTS = {
       { minHours: 2, refundPct: 50, fee: 0 },
     ],
     /** Debited from the partner when they cancel a trip with bookings this close to departure */
-    partnerCancelPenalty: 50,
+    partnerCancelPenalty: 100,
     partnerCancelPenaltyHours: 12,
+    /** After due departAt, still send the once-off start push for this many minutes (housekeeping) */
+    partnerStartRemindMin: 180,
+    /** Push passengers once when still SCHEDULED this many minutes past departAt */
+    lateStartNotifyMin: 15,
+    /** Auto SCHEDULED→RUNNING when GPS leaves origin within the start window */
+    softStartEnabled: true,
+    /** Metres from origin stop before soft-start may fire */
+    softStartLeaveRadiusM: 300,
   },
   approvals: {
     payoutThreshold: 5000,
@@ -67,19 +90,19 @@ const DEFAULTS = {
     onCallPhones: [],
     sosPingSeconds: 5,
     /**
-     * Other-city safety selfies (instant MULTI_CITY + scheduled corridor / route trips).
-     * City rides never. Only car / auto (allow-list). Bike, e-rick, bus never.
+     * Car safety selfies (city + other-city instant rides, and scheduled car trips).
+     * Bike, scooter, auto, e-rick, bus never.
      */
     multiCitySelfieRequired: true,
     /** Preferred: only these slugs require selfies */
-    multiCitySelfieAllowSlugs: ['car', 'auto', 'taxi', 'cab'],
+    multiCitySelfieAllowSlugs: ['car', 'taxi', 'cab'],
     /** Legacy exclude list — still applied after allow-list when present */
-    multiCitySelfieExcludeSlugs: ['bus', 'bike', 'e-rick', 'erick', 'erickshaw'],
+    multiCitySelfieExcludeSlugs: ['bus', 'bike', 'scooter', 'auto', 'e-rick', 'erick', 'erickshaw'],
     /**
-     * In-trip voice recording (passenger + partner), car / auto only while IN_PROGRESS.
+     * In-trip voice recording (passenger + partner), car only while IN_PROGRESS.
      */
     voiceRecordingEnabled: true,
-    voiceRecordingAllowSlugs: ['car', 'auto', 'taxi', 'cab'],
+    voiceRecordingAllowSlugs: ['car', 'taxi', 'cab'],
   },
   /**
    * Partner KYC identity path (Aadhaar / DL).
@@ -92,20 +115,70 @@ const DEFAULTS = {
   },
   /** Instant city / multi-city / parcel ride behaviour */
   rides: {
-    /** Auto-cancel SEARCHING with no partner after this many minutes; passenger is notified */
-    searchTimeoutMin: 15,
+    /** Fallback SEARCHING timeout (minutes) when type-specific unset */
+    searchTimeoutMin: 8,
+    searchTimeoutMinCity: 5,
+    searchTimeoutMinMulti: 8,
+    searchTimeoutMinParcel: 8,
     /**
      * Once per ride: push passenger when assigned partner is within this km of pickup
      * (ASSIGNED / DRIVER_ARRIVING). Default 3 km per client safety requirement.
      */
     approachNotifyKm: 3,
+    /** Partner must leave ASSIGNED (Going / Arrived) or move toward stop within this many seconds */
+    acceptResponseSec: 90,
+    /** After ARRIVED: free wait uses category waiting rule; then this grace (min) before passenger no-show */
+    noShowGraceMin: 3,
+    /** Passenger near agreed stop (km) counts as present for partner-no-show claims */
+    passengerPresentKm: 0.25,
+    /** Partner ARRIVED must be within this km of agreed pickup/stop */
+    arriveRadiusKm: 0.3,
+    /** Strikes before partner is forced offline */
+    strikeBlockAfter: 3,
+    /** Hours partner stays blocked after hitting strike threshold */
+    strikeBlockHours: 24,
+  },
+  /** Cancel / no-show fees (charged on fault) */
+  fees: {
+    cancellationFee: 20,
+    multiCityCancellationFee: 50,
+    passengerNoShowFee: 20,
+    /** Free wait before passenger cancel fee applies (mins after partner arrived) */
+    cancelGraceMin: 3,
+    waitingChargeEnabled: true,
+    gstPct: 0,
+    driverWithdrawalMin: 1000,
+  },
+  /**
+   * Partner Rate Card “Extra Earnings” display (not yet applied in fare math).
+   * Admin can tune copy/numbers; apps read via /api/app-config and /api/drivers/rate-card.
+   */
+  rateCard: {
+    peakSurgeMax: 1.5,
+    peakWindows: '7 AM - 11 AM, 5 PM - 9 PM',
+    nightPct: 20,
+    nightWindow: '11 PM - 5 AM',
+    longPickupKm: 2,
+    longPickupPerKm: 5,
+    /** Included km shown as “Base Fare / First X km” when > 0 (city hail display only) */
+    baseIncludedKm: 2,
   },
   retention: {
     rideLocationDays: 180,
     adminSessionIdleHours: 12,
-    /** Read inbox notifications older than this are removed (unread ones stay) */
-    notificationDays: 120,
+    /** Inbox notifications older than this are removed for passengers, partners, and admin sends */
+    notificationDays: 30,
   },
+  /**
+   * Partner app Rewards cards + detail pages (health / accident / medicine).
+   * Editable from Admin → Settings → Partner rewards.
+   */
+  partnerRewards: { ...partnerRewardsDefaults },
+  /**
+   * Partner ride-milestone incentives (daily / weekly / bonus) credited to wallet.
+   * Editable from Admin → Settings → Incentives.
+   */
+  incentives: { ...incentiveDefaults },
 };
 
 const settingKey = (key) => `cfg:setting:${key}`;

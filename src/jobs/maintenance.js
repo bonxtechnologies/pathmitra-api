@@ -3,7 +3,7 @@
  * - expire SEARCHING rides with no partner (searchTimeoutMin)
  * - route trips: create trips from repeating schedules, cancel never-started trips, finish stuck ones
  * - ride GPS partitions: keep months ahead; once a day archive + drop months past retention
- * - retention: idle admin sessions, long-ended device sessions, old read notifications, delivered outbox rows
+ * - retention: idle admin sessions, long-ended device sessions, notifications older than 30 days, delivered outbox rows
  * - reconciliation: yesterday's Razorpay / wallet / ledger check, once, after RECONCILIATION_HOUR_IST
  */
 const prisma = require('../config/db');
@@ -46,7 +46,8 @@ async function retention() {
   const devices = await prisma.deviceSession.deleteMany({
     where: { OR: [{ revokedAt: { lt: old } }, { expiresAt: { lt: old } }] },
   });
-  const notifications = await partitions.trimNotifications(Math.max(30, Number(r.notificationDays) || 120));
+  const notifyDays = Math.min(30, Math.max(1, Number(r.notificationDays) || 30));
+  const notifications = await partitions.trimNotifications(notifyDays);
   const outbox = await require('../services/outboxService').purgeDelivered();
   return { rideLocations, sessions: sessions.count, deviceSessions: devices.count, notifications, outbox: outbox.count };
 }
@@ -57,6 +58,8 @@ async function tick() {
   try {
     const unmatched = await rideService.expireUnmatchedSearches(appRef?.get?.('io'));
     if (unmatched.cancelled) console.log('[maintenance] unmatched searches', unmatched);
+    const silent = await require('../services/rideReliabilityService').expireSilentPartners(appRef?.get?.('io'));
+    if (silent.cancelled) console.log('[maintenance] silent partners', silent);
     const trips = await routeTripService.housekeeping();
     if (trips.created || trips.cancelled || trips.finished) console.log('[maintenance] route trips', trips);
     const corridor = await require('../services/corridorMatchService').expireStale();

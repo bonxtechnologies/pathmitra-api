@@ -15,11 +15,12 @@ const config = require('../config');
 
 const LOCAL_DIR = path.resolve(__dirname, '../../uploads');
 
+/**
+ * Images are WebP-only (smaller storage). PDF remains for KYC docs; audio for ride voice.
+ * Clients convert camera/gallery picks to image/webp before presign.
+ */
 const ALLOWED_TYPES = {
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
   'image/webp': 'webp',
-  'image/heic': 'heic',
   'application/pdf': 'pdf',
   'audio/mp4': 'm4a',
   'audio/m4a': 'm4a',
@@ -31,7 +32,19 @@ const ALLOWED_TYPES = {
   'audio/3gpp': '3gp',
 };
 
-const PURPOSES = new Set(['KYC', 'AVATAR', 'VEHICLE', 'RIDE_SELFIE', 'RIDE_VOICE']);
+const PURPOSES = new Set([
+  'KYC',
+  'AVATAR',
+  'VEHICLE',
+  'RIDE_SELFIE',
+  'RIDE_VOICE',
+  'CHAT_IMAGE',
+  /** Admin promo push banners — served via permanent public URL for FCM */
+  'NOTIFY_IMAGE',
+]);
+const IMAGE_PURPOSES = new Set(['AVATAR', 'VEHICLE', 'RIDE_SELFIE', 'CHAT_IMAGE', 'NOTIFY_IMAGE']);
+/** FCM-friendly cap for shade images (well under the 1MB platform limit). */
+const NOTIFY_IMAGE_MAX_BYTES = 200 * 1024;
 
 let s3Client = null;
 function s3() {
@@ -66,14 +79,36 @@ function buildKey({ purpose, ownerId, docType, ext }) {
  */
 async function createUpload({ purpose, ownerId, docType, contentType, size }) {
   if (!PURPOSES.has(purpose)) throw badRequest('Invalid upload purpose');
-  const ext = ALLOWED_TYPES[contentType];
-  if (!ext) throw badRequest('Unsupported file type for this upload');
-  if (size != null && Number(size) > config.aws.maxUploadBytes) {
-    throw badRequest(`File too large (max ${Math.round(config.aws.maxUploadBytes / 1024 / 1024)} MB)`);
+  const ct = String(contentType || '').toLowerCase();
+  if (IMAGE_PURPOSES.has(purpose) && ct !== 'image/webp') {
+    throw badRequest('Images must be uploaded as WebP (image/webp)');
+  }
+  if (purpose === 'KYC' && ct.startsWith('image/') && ct !== 'image/webp') {
+    throw badRequest('KYC images must be uploaded as WebP (image/webp)');
+  }
+  const ext = ALLOWED_TYPES[ct];
+  if (!ext) {
+    if (ct.startsWith('image/')) {
+      throw badRequest('Images must be uploaded as WebP (image/webp)');
+    }
+    throw badRequest('Unsupported file type for this upload');
+  }
+  const maxBytes = purpose === 'NOTIFY_IMAGE' ? NOTIFY_IMAGE_MAX_BYTES : config.aws.maxUploadBytes;
+  if (size != null && Number(size) > maxBytes) {
+    throw badRequest(
+      purpose === 'NOTIFY_IMAGE'
+        ? 'Notify image must be WebP under 200 KB'
+        : `File too large (max ${Math.round(config.aws.maxUploadBytes / 1024 / 1024)} MB)`
+    );
   }
 
   const key = buildKey({ purpose, ownerId, docType, ext });
   const expiresIn = config.aws.uploadUrlTtlSec;
+  /** Permanent public HTTPS (or LAN http in dev) — FCM fetches this for shade images. */
+  const publicUrl =
+    purpose === 'NOTIFY_IMAGE'
+      ? `${String(config.publicApiUrl).replace(/\/$/, '')}/api/public/notify-images/${key}`
+      : null;
 
   if (useS3()) {
     const { PutObjectCommand } = require('@aws-sdk/client-s3');
@@ -81,7 +116,7 @@ async function createUpload({ purpose, ownerId, docType, contentType, size }) {
     const cmd = new PutObjectCommand({
       Bucket: config.aws.s3Bucket,
       Key: key,
-      ContentType: contentType,
+      ContentType: ct,
       ServerSideEncryption: 'AES256',
       Metadata: { owner: String(ownerId), purpose },
     });
@@ -90,20 +125,22 @@ async function createUpload({ purpose, ownerId, docType, contentType, size }) {
       mode: 's3',
       method: 'PUT',
       uploadUrl,
-      headers: { 'Content-Type': contentType, 'x-amz-server-side-encryption': 'AES256' },
+      headers: { 'Content-Type': ct, 'x-amz-server-side-encryption': 'AES256' },
       fileUrl: `s3://${config.aws.s3Bucket}/${key}`,
+      publicUrl,
       key,
       expiresIn,
     };
   }
 
-  const token = jwt.sign({ key, ct: contentType, op: 'put' }, config.jwt.secret, { expiresIn });
+  const token = jwt.sign({ key, ct, op: 'put' }, config.jwt.secret, { expiresIn });
   return {
     mode: 'local',
     method: 'PUT',
     uploadUrl: `${config.publicApiUrl}/api/uploads/local?token=${encodeURIComponent(token)}`,
-    headers: { 'Content-Type': contentType },
+    headers: { 'Content-Type': ct },
     fileUrl: `local://${key}`,
+    publicUrl,
     key,
     expiresIn,
   };
@@ -136,6 +173,12 @@ async function signViewUrl(fileUrl) {
     const slash = rest.indexOf('/');
     const Bucket = rest.slice(0, slash);
     const Key = rest.slice(slash + 1);
+    if (!config.aws.s3Bucket || Bucket !== config.aws.s3Bucket) {
+      throw Object.assign(new Error('Storage bucket not allowed'), { status: 403 });
+    }
+    if (!Key || Key.includes('..')) {
+      throw Object.assign(new Error('Invalid storage key'), { status: 400 });
+    }
     const { GetObjectCommand } = require('@aws-sdk/client-s3');
     const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
     return getSignedUrl(
@@ -161,7 +204,29 @@ async function signViewUrl(fileUrl) {
 /**
  * Open a readable stream for an opaque storage ref (for authenticated inline viewers).
  * Returns { stream, contentType } or null if missing.
+ * S3 reads are restricted to our configured bucket only (no cross-bucket fetch).
  */
+/** Stream an opaque storage ref to an Express response. Returns false if missing. */
+async function pipeToResponse(res, fileUrl) {
+  const opened = await openReadStream(fileUrl);
+  if (!opened?.stream) return false;
+  res.setHeader('Content-Type', opened.contentType || 'image/webp');
+  res.setHeader('Cache-Control', 'private, max-age=60');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  if (typeof opened.stream.pipe === 'function') {
+    await new Promise((resolve, reject) => {
+      opened.stream.on('error', reject);
+      opened.stream.on('end', resolve);
+      opened.stream.pipe(res);
+    });
+    return true;
+  }
+  const chunks = [];
+  for await (const chunk of opened.stream) chunks.push(chunk);
+  res.end(Buffer.concat(chunks.map((c) => (Buffer.isBuffer(c) ? c : Buffer.from(c)))));
+  return true;
+}
+
 async function openReadStream(fileUrl) {
   const s = String(fileUrl || '');
   if (s.startsWith('s3://')) {
@@ -170,12 +235,22 @@ async function openReadStream(fileUrl) {
     if (slash < 0) return null;
     const Bucket = rest.slice(0, slash);
     const Key = rest.slice(slash + 1);
+    if (!config.aws.s3Bucket || Bucket !== config.aws.s3Bucket) {
+      throw Object.assign(new Error('Storage bucket not allowed'), { status: 403 });
+    }
+    if (!Key || Key.includes('..')) {
+      throw Object.assign(new Error('Invalid storage key'), { status: 400 });
+    }
     const { GetObjectCommand } = require('@aws-sdk/client-s3');
     const out = await s3().send(new GetObjectCommand({ Bucket, Key }));
     return { stream: out.Body, contentType: out.ContentType || 'image/jpeg' };
   }
   if (s.startsWith('local://')) {
-    const full = localPath(s.slice('local://'.length));
+    const key = s.slice('local://'.length);
+    if (!key || key.includes('..')) {
+      throw Object.assign(new Error('Invalid storage key'), { status: 400 });
+    }
+    const full = localPath(key);
     if (!fs.existsSync(full)) return null;
     const ext = path.extname(full).toLowerCase();
     const contentType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
@@ -234,15 +309,45 @@ async function deleteFile(fileUrl) {
   return false;
 }
 
+/**
+ * Attach display hints while keeping opaque `avatarUrl` in DB.
+ * `photoUrl` is a relative authenticated path — clients prefix with API_URL + Bearer.
+ * (Signed absolute localhost URLs break on physical devices.)
+ */
+async function withPhotoUrl(user) {
+  if (!user) return user;
+  if (!user.avatarUrl) return { ...user, photoUrl: null };
+  // Cache-bust when the stored ref changes
+  const v = encodeURIComponent(String(user.avatarUrl).slice(-48));
+  return { ...user, photoUrl: `/api/auth/me/avatar?v=${v}` };
+}
+
+/**
+ * Resolve a public notify-image key to an opaque storage ref.
+ * Only keys under notify_image/ are allowed (FCM / CDN fetch path).
+ */
+function notifyImageRefFromKey(key) {
+  const k = String(key || '').replace(/^\/+/, '');
+  if (!k.startsWith('notify_image/') || k.includes('..')) {
+    throw Object.assign(new Error('Not found'), { status: 404 });
+  }
+  if (useS3()) return `s3://${config.aws.s3Bucket}/${k}`;
+  return `local://${k}`;
+}
+
 module.exports = {
   ALLOWED_TYPES,
+  NOTIFY_IMAGE_MAX_BYTES,
   createUpload,
   isOwnedReference,
   signViewUrl,
+  withPhotoUrl,
   openReadStream,
+  pipeToResponse,
   verifyLocalToken,
   writeLocal,
   localPath,
   deleteFile,
   useS3,
+  notifyImageRefFromKey,
 };

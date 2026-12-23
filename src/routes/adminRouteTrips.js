@@ -5,8 +5,27 @@ const routeTripService = require('../services/routeTripService');
 const auditService = require('../services/auditService');
 const { success, fail } = require('../utils/response');
 const { requirePermission: need } = require('../middleware/auth');
+const { adminDriver } = require('../utils/aadhaar');
 
 const router = express.Router();
+
+function adminVehicleSummary(v) {
+  if (!v) return null;
+  return {
+    plateNumber: v.plateNumber,
+    make: v.make || null,
+    model: v.model || null,
+    color: v.color || null,
+    year: v.year ?? null,
+    seats: v.seats ?? null,
+    fuelType: v.fuelType || null,
+    isAc: v.isAc ?? null,
+    seatingType: v.seatingType || null,
+    operatorName: v.operatorName || null,
+    category: v.category?.name || null,
+    isCommercial: Boolean(v.isCommercial),
+  };
+}
 
 const POINT_FIELDS = ['name', 'city', 'state', 'corridor', 'address'];
 
@@ -116,7 +135,7 @@ router.get('/route-trips', need('routes.view'), async (req, res, next) => {
           toCity: t.toCity,
           recurring: Boolean(t.scheduleId),
           partner: t.driver.user,
-          vehicle: { plateNumber: t.vehicle.plateNumber, model: t.vehicle.model, category: t.vehicle.category?.name, isCommercial: t.vehicle.isCommercial },
+          vehicle: adminVehicleSummary(t.vehicle),
           location: t.currentLat != null ? { lat: t.currentLat, lng: t.currentLng, at: t.lastLocationAt } : null,
           cancelReason: t.cancelReason,
           cancelledBy: t.cancelledBy,
@@ -144,6 +163,7 @@ router.get('/route-trips/:id', need('routes.view'), async (req, res, next) => {
     const stopName = (seq) => t.stops[seq]?.name;
     return success(res, {
       ...t,
+      driver: adminDriver(t.driver),
       bookings: t.bookings.map((b) => ({
         ...b,
         boardingOtp: undefined,
@@ -167,7 +187,13 @@ router.get('/route-schedules', need('routes.view'), async (req, res, next) => {
       include: { driver: { include: { user: { select: { name: true, phone: true } } } }, vehicle: true },
       take: 200,
     });
-    return success(res, rows);
+    return success(
+      res,
+      rows.map((r) => ({
+        ...r,
+        driver: adminDriver(r.driver),
+      }))
+    );
   } catch (e) {
     next(e);
   }

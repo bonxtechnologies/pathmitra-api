@@ -11,18 +11,48 @@ const ridePaymentService = require('../services/ridePaymentService');
 const duesService = require('../services/duesService');
 const rideSelfieService = require('../services/rideSelfieService');
 const rideVoiceService = require('../services/rideVoiceService');
+const rideChatService = require('../services/rideChatService');
 const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
 const availablePartnersService = require('../services/availablePartnersService');
+const rideReliabilityService = require('../services/rideReliabilityService');
+const settingsService = require('../services/settingsService');
+const parcelTrackService = require('../services/parcelTrackService');
+const parcelTrackLinkService = require('../services/parcelTrackLinkService');
+const storage = require('../services/storageService');
 
 const router = express.Router();
 
-async function presentRide(ride) {
+async function presentRide(ride, { hideStartPin = false, asReceiver = false } = {}) {
   if (!ride) return ride;
   const safety = await rideSelfieService.safetyCfg();
-  return rideSelfieService.withGate(ride, safety);
+  let gated = await rideSelfieService.withGate(ride, safety);
+  // Partner must ask the passenger for the OTP — never send startPin to the driver app
+  if ((hideStartPin || asReceiver) && gated && typeof gated === 'object') {
+    const { startPin, ...rest } = gated;
+    gated = rest;
+  } else if (gated && !gated.startPin) {
+    // Ensure passenger always sees a 4-digit pin (legacy rides without column / value)
+    gated = { ...gated, startPin: rideService.startPinOf(gated) };
+  }
+  // Partner + passenger: expose OTP-verified flag after arrive (parcel collect, car selfie)
+  if (
+    gated &&
+    !asReceiver &&
+    ['ARRIVED', 'DRIVER_ARRIVING'].includes(gated.status)
+  ) {
+    gated = {
+      ...gated,
+      pickupVerified: await rideService.isPickupVerified(gated.id),
+    };
+  }
+  if (asReceiver && gated) {
+    gated = parcelTrackService.presentCityForReceiver(gated);
+  }
+  return gated;
 }
 
-const CANCELLABLE = ['REQUESTED', 'SEARCHING', 'ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED'];
+/** Passenger/partner may cancel until the trip is completed (fee rules apply after assign). */
+const CANCELLABLE = ['REQUESTED', 'SEARCHING', 'ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS'];
 const TRANSITIONS = {
   DRIVER_ARRIVING: ['ASSIGNED'],
   ARRIVED: ['ASSIGNED', 'DRIVER_ARRIVING'],
@@ -32,15 +62,21 @@ const TRANSITIONS = {
 const ALLOWED_BY_ROLE = {
   customer: ['CANCELLED'],
   driver: ['DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
+  /** Parcel receiver (app) — live map only, no status writes */
+  receiver: [],
   admin: [],
 };
-/** "Arrived" must be tapped at the pickup — waiting charges start from it */
-const ARRIVE_RADIUS_KM = Number(process.env.ARRIVE_RADIUS_KM) || 0.3;
+/** "Arrived" must be tapped at the agreed stop — waiting charges start from it */
+async function arriveRadiusKm() {
+  const cfg = await settingsService.get('rides');
+  return Number(cfg.arriveRadiusKm) || Number(process.env.ARRIVE_RADIUS_KM) || 0.3;
+}
 
-/** customer | driver | admin | null — the party roles win; admin = admin panel session with rides.view (read-only) */
+/** customer | driver | receiver | admin | null — the party roles win; admin = admin panel session with rides.view (read-only) */
 function rideRole(ride, user, req) {
   if (user.customer && ride.customerId === user.customer.id) return 'customer';
   if (user.driver && ride.driverId === user.driver.id) return 'driver';
+  if (parcelTrackService.isCityParcelReceiver(ride, user)) return 'receiver';
   if (req?.can?.('rides.view')) return 'admin';
   return null;
 }
@@ -148,15 +184,16 @@ router.post('/', authenticate, requireRoles('CUSTOMER'), idempotency(true), asyn
         dropLat: ride.dropLat,
         dropLng: ride.dropLng,
         estimatedFare: ride.estimatedFare,
+        tipAmt: ride.tipAmt || 0,
         distanceKm: ride.distanceKm,
         durationMin: ride.durationMin,
         routePolyline: ride.routePolyline || null,
         paymentMethod: ride.paymentMethod,
         parcelDesc: ride.parcelDesc,
+        parcelWeightKg: ride.parcelWeightKg,
         fromCity: ride.fromCity,
         toCity: ride.toCity,
         customer: { user: { name: ride.customer?.user?.name || null } },
-        etaMin: ride.durationMin || 8,
       });
     }
     return success(
@@ -174,6 +211,38 @@ router.post('/', authenticate, requireRoles('CUSTOMER'), idempotency(true), asyn
   }
 });
 
+/** Parcels addressed to me as receiver (live map + history) — must be before /:id */
+router.get('/incoming-parcels', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
+  try {
+    const activeOnly = req.query.active === '1' || req.query.active === 'true';
+    const [city, route] = await Promise.all([
+      parcelTrackService.listIncomingCityParcels(req.user, { activeOnly }),
+      parcelTrackService.listIncomingRouteParcels(req.user, { activeOnly }),
+    ]);
+    return success(res, { city, route });
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Sender: create / rotate secure HTTPS track link for a city parcel */
+router.post('/:id/track-link', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
+  try {
+    const out = await parcelTrackLinkService.createForCityRide(req.user, req.params.id);
+    return success(res, out, 'Track link ready', 201);
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.delete('/:id/track-link', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
+  try {
+    return success(res, await parcelTrackLinkService.revokeForCityRide(req.user, req.params.id), 'Track link revoked');
+  } catch (e) {
+    next(e);
+  }
+});
+
 router.get('/mine', authenticate, async (req, res, next) => {
   try {
     const where = {};
@@ -181,15 +250,51 @@ router.get('/mine', authenticate, async (req, res, next) => {
     else if (req.user.role === 'DRIVER' && req.user.driver) where.driverId = req.user.driver.id;
     else return success(res, []);
 
-    const createdAt = {};
+    // Optional status filter — history tabs (COMPLETED / CANCELLED / active)
+    const statusRaw = String(req.query.status || '')
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (statusRaw.length === 1) where.status = statusRaw[0];
+    else if (statusRaw.length > 1) where.status = { in: statusRaw };
+
     const from = req.query.from ? new Date(String(req.query.from)) : null;
     const to = req.query.to ? new Date(String(req.query.to)) : null;
-    if (from && !Number.isNaN(from.getTime())) createdAt.gte = from;
-    if (to && !Number.isNaN(to.getTime())) createdAt.lte = to;
-    // Next page: ?before=<createdAt of the last ride shown> (index walk, no OFFSET scan)
     const before = req.query.before ? new Date(String(req.query.before)) : null;
-    if (before && !Number.isNaN(before.getTime())) createdAt.lt = before;
-    if (createdAt.gte || createdAt.lte || createdAt.lt) where.createdAt = createdAt;
+    const range = {};
+    if (from && !Number.isNaN(from.getTime())) range.gte = from;
+    if (to && !Number.isNaN(to.getTime())) range.lte = to;
+    // Next page: ?before=<createdAt of the last ride shown> (index walk, no OFFSET scan)
+    if (before && !Number.isNaN(before.getTime())) range.lt = before;
+
+    const hasEventRange = Boolean(range.gte || range.lte);
+    const partnerHistory =
+      req.user.role === 'DRIVER' &&
+      hasEventRange &&
+      // Align with earnings summary (completedAt) / cancel time — not booking createdAt
+      (!statusRaw.length ||
+        statusRaw.every((s) => s === 'COMPLETED' || s === 'CANCELLED'));
+
+    if (partnerHistory) {
+      const at = {};
+      if (range.gte) at.gte = range.gte;
+      if (range.lte) at.lte = range.lte;
+      const eventOr = [];
+      if (!statusRaw.length || statusRaw.includes('COMPLETED')) {
+        eventOr.push({ status: 'COMPLETED', completedAt: at });
+      }
+      if (!statusRaw.length || statusRaw.includes('CANCELLED')) {
+        eventOr.push({ status: 'CANCELLED', cancelledAt: at });
+      }
+      if (eventOr.length) {
+        where.AND = [...(where.AND || []), { OR: eventOr }];
+        // status already constrained via OR branches — drop flat status to avoid AND conflict
+        delete where.status;
+      }
+      if (range.lt) where.createdAt = { ...(where.createdAt || {}), lt: range.lt };
+    } else if (range.gte || range.lte || range.lt) {
+      where.createdAt = range;
+    }
 
     const publicUser = { select: { name: true, phone: true } };
     const rides = await prisma.ride.findMany({
@@ -201,11 +306,60 @@ router.get('/mine', authenticate, async (req, res, next) => {
         customer: { select: { id: true, user: publicUser } },
         rating: true,
       },
-      orderBy: { createdAt: 'desc' },
+      // updatedAt first so freshly cancelled rides surface in history immediately
+      orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
       take: Math.min(Number(req.query.limit) || 50, 200),
     });
     const safety = await rideSelfieService.safetyCfg();
     return success(res, rides.map((r) => rideSelfieService.withGate(r, safety)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.get('/:id/cancel-preview', authenticate, async (req, res, next) => {
+  try {
+    const ride = await prisma.ride.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, customerId: true, driverId: true, status: true },
+    });
+    if (!ride) return fail(res, 'Ride not found', 404);
+    const role = rideRole(ride, req.user, req);
+    if (!role || role === 'admin') return fail(res, 'Forbidden', 403);
+    return success(res, await rideService.cancelPreview(req.params.id, { role }));
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Partner: passenger did not come to the agreed stop after wait. */
+router.post('/:id/no-show/passenger', authenticate, requireRoles('DRIVER'), async (req, res, next) => {
+  try {
+    if (!req.user.driver?.id) return fail(res, 'Forbidden', 403);
+    const updated = await rideReliabilityService.partnerReportPassengerNoShow(
+      req.params.id,
+      req.user.driver.id,
+      { io: req.app.get('io') }
+    );
+    const presented = await presentRide(updated, { hideStartPin: true });
+    return success(res, presented, 'Passenger marked no-show');
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Passenger: at agreed stop, partner never arrived. */
+router.post('/:id/no-show/partner', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
+  try {
+    if (!req.user.customer?.id) return fail(res, 'Forbidden', 403);
+    const { lat, lng } = req.body || {};
+    const updated = await rideReliabilityService.passengerReportPartnerNoShow(
+      req.params.id,
+      req.user.customer.id,
+      { lat, lng, io: req.app.get('io') }
+    );
+    const presented = await presentRide(updated, { hideStartPin: false });
+    return success(res, presented, 'Partner marked no-show');
   } catch (e) {
     next(e);
   }
@@ -218,13 +372,13 @@ router.get('/:id/live', authenticate, async (req, res, next) => {
       include: { customer: true, driver: true },
     });
     if (!ride) return fail(res, 'Ride not found', 404);
+    const role = rideRole(ride, req.user, req);
     const allowed =
-      (ride.customer && ride.customer.userId === req.user.id) ||
-      (ride.driver && ride.driver.userId === req.user.id) ||
+      Boolean(role) ||
       req.can('rides.view', 'safety.view');
     if (!allowed) return fail(res, 'Forbidden', 403);
     const loc = await locationStore.getRideLocation(ride.id);
-    return success(res, { rideId: ride.id, status: ride.status, location: loc });
+    return success(res, { rideId: ride.id, status: ride.status, location: loc, parcelRole: role === 'receiver' ? 'receiver' : undefined });
   } catch (e) {
     next(e);
   }
@@ -242,16 +396,25 @@ router.get('/:id', authenticate, async (req, res, next) => {
     });
     if (!ride) return fail(res, 'Ride not found', 404);
     const role = rideRole(ride, req.user, req);
-    // Approved partners who are online may preview SEARCHING offers for their vehicle type; everything else is party-only
+    // Only the partner holding the exclusive soft-offer may preview a SEARCHING ride
     const d = req.user.driver;
-    const canPreview = req.user.role === 'DRIVER' && ride.status === 'SEARCHING' && d?.kycStatus === 'APPROVED' && d?.isOnline;
+    let canPreview = false;
+    if (req.user.role === 'DRIVER' && ride.status === 'SEARCHING' && d?.kycStatus === 'APPROVED' && d?.isOnline) {
+      canPreview = await require('../services/dispatchService').hasExclusiveOffer(ride.id, d.id);
+    }
     if (!role && !canPreview) return fail(res, 'Forbidden', 403);
     if (!role) {
       // Offer preview: partners see the passenger's name only until they accept
       return success(res, { ...ride, customer: { user: { name: ride.customer?.user?.name || null } } });
     }
     // Selfie images are never returned — only gate flags (no download / view URLs)
-    return success(res, await presentRide(ride));
+    return success(
+      res,
+      await presentRide(ride, {
+        hideStartPin: role === 'driver' || role === 'receiver',
+        asReceiver: role === 'receiver',
+      })
+    );
   } catch (e) {
     next(e);
   }
@@ -263,18 +426,124 @@ router.post('/:id/accept', authenticate, requireRoles('DRIVER'), async (req, res
     if (dues.blocked) {
       return fail(res, `Clear your dues of ₹${dues.dues} to accept rides`, 402, { code: 'DUES_LIMIT', ...dues });
     }
-    // Atomic CAS inside assignDriver — concurrent accepts / dispatch share one winner
+    const dispatchService = require('../services/dispatchService');
+    const existing = await prisma.ride.findUnique({
+      where: { id: req.params.id },
+      select: { driverId: true, status: true },
+    });
+    const alreadyMine =
+      existing?.driverId === req.user.driver.id &&
+      ['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS'].includes(existing.status);
+    // Uber-style: only the partner who holds the exclusive soft-offer may accept
+    // (skip when Accept is retried after a successful assign)
+    if (!alreadyMine) {
+      await dispatchService.assertExclusiveOffer(req.params.id, req.user.driver.id);
+    }
+    // Atomic CAS inside assignDriver — concurrent accepts share one winner
     const assigned = await rideService.assignDriver(req.params.id, req.user.driver.id);
-    const presented = await presentRide(assigned);
+    await dispatchService.clearOfferLock(req.params.id, req.user.driver.id);
+    const forPartner = await presentRide(assigned, { hideStartPin: true });
+    const forPassenger = await presentRide(assigned, { hideStartPin: false });
     const io = req.app.get('io');
     if (io) {
-      io.to(`ride:${assigned.id}`).emit('ride:updated', presented);
+      io.to(`ride:${assigned.id}`).emit('ride:updated', forPassenger);
       if (assigned.customer?.userId) {
-        io.to(`user:${assigned.customer.userId}`).emit('ride:updated', presented);
+        io.to(`user:${assigned.customer.userId}`).emit('ride:updated', forPassenger);
       }
+      if (assigned.driver?.userId) {
+        io.to(`user:${assigned.driver.userId}`).emit('ride:updated', forPartner);
+      }
+      // Other partners may still be showing the open ride:available card
+      io.to('drivers:online').emit('ride:updated', {
+        id: assigned.id,
+        status: 'ASSIGNED',
+        rideNumber: assigned.rideNumber,
+      });
     }
     notificationService.notifyRideStatus(assigned, req.user.id);
-    return success(res, presented, 'Ride accepted');
+    return success(res, forPartner, 'Ride accepted');
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Soft decline of an exclusive dispatch offer — frees the ride for rematch. Does not cancel. */
+router.post('/:id/decline-offer', authenticate, requireRoles('DRIVER'), async (req, res, next) => {
+  try {
+    const ok = await require('../services/dispatchService').releaseOffer(
+      req.params.id,
+      req.user.driver.id
+    );
+    return success(res, { released: ok }, ok ? 'Offer declined' : 'No exclusive offer to decline');
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Passenger Try again after no accept — clear declines so all partners (incl. rejectors) can be offered. */
+router.post('/:id/retry-search', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
+  try {
+    const ride = await prisma.ride.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, status: true, customerId: true },
+    });
+    if (!ride) return fail(res, 'Ride not found', 404);
+    if (ride.customerId !== req.user.customer?.id) return fail(res, 'Forbidden', 403);
+    if (ride.status !== 'SEARCHING') return fail(res, 'Ride is not searching', 409);
+    const dispatchService = require('../services/dispatchService');
+    const result = await dispatchService.resetSearchOffers(ride.id);
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user:${req.user.id}`).emit('ride:search', { rideId: ride.id, state: 'offered' });
+    }
+    return success(res, result, 'Search restarted');
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Passenger add more for higher acceptance — bump tip into estimatedFare while SEARCHING. */
+router.post('/:id/boost', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
+  try {
+    if (!req.user.customer) return fail(res, 'Customer profile required', 400);
+    const tipAmt = req.body?.tipAmt ?? req.body?.amount ?? 0;
+    const ride = await rideService.applySearchBoost(req.user.customer.id, req.params.id, tipAmt);
+    const io = req.app.get('io');
+    if (io) {
+      io.to('drivers:online').emit('ride:available', {
+        id: ride.id,
+        rideNumber: ride.rideNumber,
+        type: ride.type,
+        status: ride.status,
+        categoryId: ride.categoryId,
+        category: ride.category,
+        pickupAddress: ride.pickupAddress,
+        dropAddress: ride.dropAddress,
+        pickupLat: ride.pickupLat,
+        pickupLng: ride.pickupLng,
+        dropLat: ride.dropLat,
+        dropLng: ride.dropLng,
+        estimatedFare: ride.estimatedFare,
+        tipAmt: ride.tipAmt,
+        distanceKm: ride.distanceKm,
+        durationMin: ride.durationMin,
+        routePolyline: ride.routePolyline || null,
+        paymentMethod: ride.paymentMethod,
+        parcelDesc: ride.parcelDesc,
+        parcelWeightKg: ride.parcelWeightKg,
+        fromCity: ride.fromCity,
+        toCity: ride.toCity,
+        customer: { user: { name: ride.customer?.user?.name || null } },
+      });
+      io.to(`user:${req.user.id}`).emit('ride:search', {
+        rideId: ride.id,
+        state: 'offered',
+        tipAmt: ride.tipAmt,
+        estimatedFare: ride.estimatedFare,
+      });
+    }
+    const applied = Math.max(0, Math.round(Number(tipAmt) || 0));
+    return success(res, ride, applied > 0 ? 'Boost applied' : 'Boost cleared');
   } catch (e) {
     next(e);
   }
@@ -308,7 +577,7 @@ router.post('/:id/voice', authenticate, requireRoles('CUSTOMER', 'DRIVER'), asyn
   }
 });
 
-/** Other-city (MULTI_CITY) safety selfie — car/auto only */
+/** Car safety selfie — city and other-city rides */
 router.post('/:id/selfie', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
   try {
     const updated = await rideSelfieService.submit(req.user, req.params.id, req.body || {});
@@ -337,10 +606,35 @@ router.get('/:id/selfie/:side', authenticate, requireRoles('CUSTOMER', 'DRIVER')
   }
 });
 
+/**
+ * Ride-party profile photo. DB stores opaque local:// / s3:// refs that Image cannot load.
+ * who = customer | driver. Only the two ride parties may view.
+ */
+router.get('/:id/avatar/:who', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
+  try {
+    const who = String(req.params.who || '').toLowerCase();
+    if (who !== 'customer' && who !== 'driver') return fail(res, 'Not found', 404);
+    const ride = await prisma.ride.findUnique({
+      where: { id: req.params.id },
+      include: RIDE_PUBLIC_INCLUDE,
+    });
+    if (!ride) return fail(res, 'Ride not found', 404);
+    const role = rideRole(ride, req.user, req);
+    if (role !== 'customer' && role !== 'driver') return fail(res, 'Forbidden', 403);
+    const ref = who === 'customer' ? ride.customer?.user?.avatarUrl : ride.driver?.user?.avatarUrl;
+    if (!ref) return fail(res, 'No profile photo', 404);
+    const ok = await storage.pipeToResponse(res, ref);
+    if (!ok) return fail(res, 'Profile photo missing', 404);
+    return undefined;
+  } catch (e) {
+    next(e);
+  }
+});
+
 router.post('/:id/status', authenticate, async (req, res, next) => {
   try {
     const { status, cancelReason } = req.body;
-    const ride = await prisma.ride.findUnique({
+    let ride = await prisma.ride.findUnique({
       where: { id: req.params.id },
       include: RIDE_PUBLIC_INCLUDE,
     });
@@ -353,11 +647,16 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
 
     let arrivedExtra = {};
     if (status === 'ARRIVED') {
+      const radius = await arriveRadiusKm();
       const at = await partnerPosition(ride);
       if (at) {
         const km = rideService.haversineKm(at.lat, at.lng, ride.pickupLat, ride.pickupLng);
-        if (km > ARRIVE_RADIUS_KM) {
-          return fail(res, `You are ${Math.round(km * 1000)} m from the pickup. Tap Arrived when you reach it.`, 409);
+        if (km > radius) {
+          return fail(
+            res,
+            `You are ${Math.round(km * 1000)} m from the agreed stop. Tap Arrived when you reach it.`,
+            409
+          );
         }
       } else {
         // No fresh GPS: mark arrived but do not start the waiting clock
@@ -366,7 +665,32 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
     }
 
     if (status === 'IN_PROGRESS') {
-      await rideSelfieService.assertCanStart(ride);
+      const isParcel = String(ride.type || '').toUpperCase() === 'PARCEL';
+      if (isParcel) {
+        // Parcel order: OTP verify → collect pay → start (OTP already verified; no re-entry)
+        await rideService.assertPickupVerified(ride.id);
+        ride = (await rideService.assertParcelPaidToStart(ride)) || ride;
+      } else {
+        const safety = await rideSelfieService.safetyCfg();
+        const selfieRequired = rideSelfieService.isRequired(ride, safety);
+        const alreadyVerified = await rideService.isPickupVerified(ride.id);
+        if (!alreadyVerified) {
+          // City / multi-city: OTP starts non-car trips; car trips verify OTP first, then selfie
+          rideService.assertStartPin(ride, req.body.startPin || req.body.otp);
+          if (!ride.startPin) {
+            await prisma.ride.update({
+              where: { id: ride.id },
+              data: { startPin: rideService.startPinOf(ride) },
+            });
+          }
+          if (selfieRequired) {
+            await rideService.verifyPickupPin(ride, req.body.startPin || req.body.otp);
+          }
+        } else if (selfieRequired && (req.body.startPin || req.body.otp)) {
+          rideService.assertStartPin(ride, req.body.startPin || req.body.otp);
+        }
+        await rideSelfieService.assertCanStart(ride);
+      }
     }
 
     let updated;
@@ -378,25 +702,52 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
       await rideVoiceService.purgeForRide(req.params.id).catch((e) => console.warn('[voice] purge', e.message));
       updated = await prisma.ride.findUnique({ where: { id: req.params.id }, include: { ...RIDE_PUBLIC_INCLUDE, rating: true } }) || updated;
     } else if (status === 'CANCELLED') {
-      updated = await rideService.updateRideStatus(req.params.id, 'CANCELLED', {
-        cancelledBy: req.user.role,
-        cancelReason: cancelReason ? String(cancelReason).slice(0, 300) : null,
-      }, { fromStatuses: CANCELLABLE });
-      await locationStore.clearRideLocation(req.params.id);
+      const cancelIo = req.app.get('io');
+      if (role === 'customer') {
+        updated = await rideReliabilityService.handlePassengerCancel(req.params.id, { io: cancelIo });
+      } else if (role === 'driver') {
+        updated = await rideReliabilityService.handlePartnerCancel(req.params.id, { io: cancelIo });
+      } else {
+        updated = await rideReliabilityService.cancelWithFault(req.params.id, {
+          fault: 'SYSTEM',
+          cancelledBy: 'SYSTEM',
+          cancelReason: cancelReason ? String(cancelReason).slice(0, 300) : 'Cancelled',
+          fee: 0,
+          io: cancelIo,
+        });
+      }
       await rideSelfieService.purgeForRide(req.params.id).catch((e) => console.warn('[selfie] purge', e.message));
       await rideVoiceService.purgeForRide(req.params.id).catch((e) => console.warn('[voice] purge', e.message));
       updated = await prisma.ride.findUnique({ where: { id: req.params.id }, include: { ...RIDE_PUBLIC_INCLUDE, rating: true } }) || updated;
+      const presented = await presentRide(updated, { hideStartPin: role === 'driver' });
+      // Fault cancel already socket+notify'd inside cancelWithFault
+      return success(res, presented, 'Status updated');
+    } else if (status === 'DRIVER_ARRIVING' && role === 'driver') {
+      updated = await rideReliabilityService.markEnRoute(req.params.id, req.user.driver.id);
     } else {
       updated = await rideService.updateRideStatus(req.params.id, status, arrivedExtra, { fromStatuses: TRANSITIONS[status] });
     }
-    const presented = await presentRide(updated);
+    const presented = await presentRide(updated, { hideStartPin: role === 'driver' });
     const io = req.app.get('io');
     if (io) {
-      io.to(`ride:${updated.id}`).emit('ride:updated', presented);
-      if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', presented);
-      if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', presented);
+      const forPassenger = await presentRide(updated, { hideStartPin: false });
+      const forPartner = await presentRide(updated, { hideStartPin: true });
+      io.to(`ride:${updated.id}`).emit('ride:updated', forPassenger);
+      if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', forPassenger);
+      if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', forPartner);
+      // Parcel receiver (app) — same live updates for on-the-way map
+      if (String(updated.type || '').toUpperCase() === 'PARCEL' && updated.receiverPhone) {
+        const receiverUserId = await parcelTrackService.findReceiverUserIdByPhone(updated.receiverPhone);
+        if (receiverUserId && receiverUserId !== updated.customer?.userId) {
+          const forReceiver = await presentRide(updated, { hideStartPin: true, asReceiver: true });
+          io.to(`user:${receiverUserId}`).emit('ride:updated', forReceiver);
+        }
+      }
     }
-    notificationService.notifyRideStatus(updated, req.user.id);
+    // Complete is idempotent — a retry must not send Trip completed again
+    if (!(status === 'COMPLETED' && ride.status === 'COMPLETED')) {
+      notificationService.notifyRideStatus(updated, req.user.id);
+    }
     return success(res, presented, 'Status updated');
   } catch (e) {
     next(e);
@@ -412,6 +763,36 @@ router.post('/:id/location', authenticate, requireRoles('DRIVER'), async (req, r
       req.app.get('io')
     );
     return success(res, result);
+  } catch (e) {
+    next(e);
+  }
+});
+
+/**
+ * Pickup OTP: verify passenger code without starting the trip.
+ * Parcel: verify → collect payment → start.
+ * Car: verify → safety selfie → start.
+ * Other vehicles: apps may start in the same step with the OTP.
+ */
+router.post('/:id/verify-pickup', authenticate, requireRoles('DRIVER'), async (req, res, next) => {
+  try {
+    const ride = await prisma.ride.findUnique({
+      where: { id: req.params.id },
+      include: RIDE_PUBLIC_INCLUDE,
+    });
+    if (!ride || ride.driverId !== req.user.driver?.id) return fail(res, 'Ride not found', 404);
+    const out = await rideService.verifyPickupPin(ride, req.body.startPin || req.body.otp);
+    const presented = await presentRide(ride, { hideStartPin: true });
+    const payload = { ...presented, pickupVerified: out.pickupVerified };
+    const io = req.app.get('io');
+    if (io) {
+      const forPassenger = await presentRide(ride, { hideStartPin: false });
+      const passengerPayload = { ...forPassenger, pickupVerified: out.pickupVerified };
+      io.to(`ride:${ride.id}`).emit('ride:updated', passengerPayload);
+      if (ride.customer?.userId) io.to(`user:${ride.customer.userId}`).emit('ride:updated', passengerPayload);
+      if (ride.driver?.userId) io.to(`user:${ride.driver.userId}`).emit('ride:updated', payload);
+    }
+    return success(res, payload, 'Pickup verified');
   } catch (e) {
     next(e);
   }
@@ -444,6 +825,30 @@ router.post('/:id/collect/cash', authenticate, requireRoles('DRIVER'), async (re
   }
 });
 
+router.post('/:id/collect/wallet', authenticate, requireRoles('DRIVER'), async (req, res, next) => {
+  try {
+    return success(res, await ridePaymentService.requestWallet(req.params.id, req.user.driver.id), 'Wallet payment requested');
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.post('/:id/collect/wallet/cancel', authenticate, requireRoles('DRIVER'), async (req, res, next) => {
+  try {
+    return success(res, await ridePaymentService.cancelWalletRequest(req.params.id, req.user.driver.id), 'Wallet request cancelled');
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.post('/:id/collect/wallet/pay', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
+  try {
+    return success(res, await ridePaymentService.payWallet(req.params.id, req.user.customer.id), 'Wallet payment recorded');
+  } catch (e) {
+    next(e);
+  }
+});
+
 router.post('/:id/collect/simulate', authenticate, requireRoles('DRIVER'), async (req, res, next) => {
   try {
     return success(res, await ridePaymentService.simulatePaid(req.params.id, req.user.driver.id), 'Payment simulated');
@@ -466,6 +871,32 @@ router.post('/:id/rating', authenticate, requireRoles('CUSTOMER'), async (req, r
       update: { score, review },
     });
     return success(res, rating, 'Rated', 201);
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** In-ride passenger ↔ partner chat */
+router.get('/:id/messages', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
+  try {
+    return success(res, await rideChatService.list(req.user, req.params.id, { after: req.query.after }));
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.post('/:id/messages', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
+  try {
+    const io = req.app.get('io');
+    return success(res, await rideChatService.send(req.user, req.params.id, req.body || {}, io), 'Sent', 201);
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.post('/:id/messages/read', authenticate, requireRoles('CUSTOMER', 'DRIVER'), async (req, res, next) => {
+  try {
+    return success(res, await rideChatService.markRead(req.user, req.params.id));
   } catch (e) {
     next(e);
   }

@@ -82,3 +82,27 @@ test('India day range is independent of server time zone', () => {
   assert.equal(start.toISOString(), '2026-10-19T18:30:00.000Z');
   assert.equal(end.getTime() - start.getTime(), 86400000);
 });
+
+test('effectiveDelayMin uses overdue minutes while still SCHEDULED', () => {
+  const past = new Date(Date.now() - 20 * 60000);
+  assert.equal(svc.effectiveDelayMin({ status: 'RUNNING', delayMin: 5, departAt: past }), 5);
+  assert.ok(svc.effectiveDelayMin({ status: 'SCHEDULED', delayMin: 0, departAt: past }) >= 19);
+  assert.equal(
+    svc.effectiveDelayMin({ status: 'SCHEDULED', delayMin: 40, departAt: past }),
+    40
+  );
+  assert.ok(DEFAULTS.routeTrips.partnerStartRemindMin === 180);
+  assert.ok(DEFAULTS.routeTrips.startWindowMin === 0);
+  assert.ok(DEFAULTS.routeTrips.hitchRadiusKm === 1);
+  assert.ok(DEFAULTS.routeTrips.lateStartNotifyMin === 15);
+  assert.ok(DEFAULTS.routeTrips.softStartEnabled === true);
+  assert.ok(DEFAULTS.routeTrips.softStartLeaveRadiusM === 300);
+  assert.equal(svc.startWindowMin(DEFAULTS.routeTrips), 0);
+  const due = new Date(Date.now() - 60000);
+  const future = new Date(Date.now() + 60000);
+  assert.ok(svc.canStartByDepartAt({ departAt: due }, DEFAULTS.routeTrips));
+  assert.ok(!svc.canStartByDepartAt({ departAt: future }, DEFAULTS.routeTrips));
+  assert.ok(svc.isBusTrip({ vehicle: { category: { slug: 'bus' } } }));
+  assert.ok(svc.isBusTrip({ vehicle: { category: { name: 'City Bus' } } }));
+  assert.ok(!svc.isBusTrip({ vehicle: { category: { slug: 'bike' } } }));
+});

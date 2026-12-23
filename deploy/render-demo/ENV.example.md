@@ -19,7 +19,8 @@ APP_ROLE=all
 TRUST_PROXY=1
 PUBLIC_API_URL=https://YOUR-SERVICE.onrender.com
 DATABASE_URL=<Neon pooled URL>
-REDIS_URL=<Upstash rediss:// URL>
+# Prefer empty on single-instance Render demo (in-memory). Or local: redis://127.0.0.1:6379
+REDIS_URL=
 JWT_SECRET=<32+ random chars>
 JWT_EXPIRES_IN=7d
 CORS_ORIGINS=*

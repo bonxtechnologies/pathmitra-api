@@ -1,5 +1,12 @@
 /**
  * Express rate limiter backed by Redis INCR (memory fallback via redis.js).
+ *
+ * Security model:
+ *  - OTP / auth / refresh stay on dedicated tight limiters (route-mounted).
+ *  - Global /api traffic is split by method:
+ *      GET/HEAD  → generous (smooth map polling / browsing)
+ *      writes    → strict (abuse / credential stuffing / spam)
+ *  - Signed-in traffic is keyed by user id; anonymous by IP (CGNAT-safe).
  */
 
 const redis = require('../config/redis');
@@ -34,12 +41,12 @@ function redisRateLimit({
   };
 }
 
-/** Stricter limiter for OTP endpoints */
+/** Stricter limiter for OTP endpoints (login phone, or signed-in user for /me/* OTP) */
 const otpSendLimiter = redisRateLimit({
   prefix: 'rl:otp-send',
   windowSec: 60,
   max: 8,
-  keyFn: (req) => req.body?.phone || req.ip,
+  keyFn: (req) => req.user?.id || req.body?.phone || req.ip,
 });
 
 /**
@@ -68,19 +75,30 @@ const refreshLimiter = redisRateLimit({
 });
 
 /**
- * Signed-in traffic is limited per user, anonymous traffic per IP. Mobile carriers put thousands
- * of phones behind one IP (CGNAT), so an IP-only limit would block real users at scale.
+ * Read vs write buckets — map/home polling is GET-heavy; mutations stay tight.
+ * Env overrides keep load-test / prod tuning without code changes.
  */
-const userLimiter = redisRateLimit({
-  prefix: 'rl:api:u',
+const userReadLimiter = redisRateLimit({
+  prefix: 'rl:api:u:r',
   windowSec: 60,
-  max: Number(process.env.API_RATE_PER_USER_MIN) || 300,
+  max: Number(process.env.API_RATE_READ_PER_USER_MIN) || Number(process.env.API_RATE_PER_USER_MIN) || 480,
   keyFn: (req) => req.rateUser,
 });
-const ipLimiter = redisRateLimit({
-  prefix: 'rl:api:ip',
+const userWriteLimiter = redisRateLimit({
+  prefix: 'rl:api:u:w',
   windowSec: 60,
-  max: Number(process.env.API_RATE_PER_IP_MIN) || 1200,
+  max: Number(process.env.API_RATE_WRITE_PER_USER_MIN) || 90,
+  keyFn: (req) => req.rateUser,
+});
+const ipReadLimiter = redisRateLimit({
+  prefix: 'rl:api:ip:r',
+  windowSec: 60,
+  max: Number(process.env.API_RATE_READ_PER_IP_MIN) || Number(process.env.API_RATE_PER_IP_MIN) || 2000,
+});
+const ipWriteLimiter = redisRateLimit({
+  prefix: 'rl:api:ip:w',
+  windowSec: 60,
+  max: Number(process.env.API_RATE_WRITE_PER_IP_MIN) || 300,
 });
 
 function bearerSubject(req) {
@@ -93,14 +111,20 @@ function bearerSubject(req) {
   }
 }
 
+function isReadMethod(method) {
+  const m = String(method || 'GET').toUpperCase();
+  return m === 'GET' || m === 'HEAD' || m === 'OPTIONS';
+}
+
 function apiLimiter(req, res, next) {
   if (process.env.RATE_LIMIT_DISABLED === 'true' && process.env.NODE_ENV !== 'production') return next();
   const sub = bearerSubject(req);
+  const read = isReadMethod(req.method);
   if (sub) {
     req.rateUser = sub;
-    return userLimiter(req, res, next);
+    return (read ? userReadLimiter : userWriteLimiter)(req, res, next);
   }
-  return ipLimiter(req, res, next);
+  return (read ? ipReadLimiter : ipWriteLimiter)(req, res, next);
 }
 
 module.exports = {

@@ -68,7 +68,14 @@ router.post('/requests/:id/reject', partner, wrap(async (req, res) => {
 }));
 
 router.post('/requests/:id/passenger-accept', passenger, idempotency(false), wrap(async (req, res) => {
-  success(res, await corridorMatchService.passengerRespond(req.user, req.params.id, { accept: true }), 'Invite accepted — trip confirmed');
+  success(
+    res,
+    await corridorMatchService.passengerRespond(req.user, req.params.id, {
+      accept: true,
+      paymentMethod: req.body?.paymentMethod,
+    }),
+    'Invite accepted — trip confirmed'
+  );
 }));
 
 router.post('/requests/:id/passenger-reject', passenger, wrap(async (req, res) => {

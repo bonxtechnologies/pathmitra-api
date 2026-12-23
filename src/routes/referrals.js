@@ -5,7 +5,8 @@ const referralService = require('../services/referralService');
 
 const router = express.Router();
 
-router.use(authenticate, requireRoles('CUSTOMER'));
+/** Passenger + partner referral dashboards (same-role invites only). */
+router.use(authenticate, requireRoles('CUSTOMER', 'DRIVER'));
 
 /** Dashboard for Add Friend tab */
 router.get('/me', async (req, res, next) => {

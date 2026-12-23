@@ -5,12 +5,12 @@
 const config = require('../config');
 const breaker = require('../lib/breaker');
 const { haversineKm, etaMinutesFromKm, DEFAULT_ROAD_FACTOR } = require('../lib/geo');
-const { toCell } = require('../lib/h3Cells');
 const cacheService = require('./cacheService');
 
 function cacheKey(fromLat, fromLng, toLat, toLng, mode = 'DRIVE') {
-  const a = toCell(fromLat, fromLng, 8);
-  const b = toCell(toLat, toLng, 8);
+  // ~11 m — H3 res 8 reused a neighbor’s road path, so partner and passenger maps diverged
+  const a = `${Number(fromLat).toFixed(4)},${Number(fromLng).toFixed(4)}`;
+  const b = `${Number(toLat).toFixed(4)},${Number(toLng).toFixed(4)}`;
   return `route:${mode}:${a}:${b}`;
 }
 

@@ -6,9 +6,10 @@
 const prisma = require('../config/db');
 const redis = require('../config/redis');
 const locationStore = require('./locationStore');
+const partnerPresence = require('./partnerPresence');
 const config = require('../config');
-const settingsService = require('./settingsService');
 const notificationService = require('./notificationService');
+const routeService = require('./routeService');
 const {
   adaptivePingSeconds,
   haversineKm,
@@ -18,6 +19,8 @@ const {
 
 const lastHotWrite = new Map();
 const lastDbSample = new Map();
+const lastLegOrigin = new Map(); // rideId -> { lat, lng, polyline }
+const LEG_POLY_REFRESH_M = 40;
 const vehicleCache = new Map(); // driverId -> { categoryId, categoryName, at }
 
 const VEHICLE_CACHE_MS = 5 * 60_000;
@@ -93,24 +96,29 @@ async function ingestPartnerLocation(driver, { lat, lng, heading, speed, rideId:
   const vehicle = await resolveVehicle(driver.id);
 
   // Only online, approved partners appear on the passenger "nearby" map
-  const record = driver.isOnline && driver.kycStatus === 'APPROVED'
-    ? await locationStore.upsertPartnerLocation({
-        driverId: driver.id,
-        userId: driver.userId,
-        lat,
-        lng,
-        categoryId: vehicle.categoryId,
-        categoryName: vehicle.categoryName,
-        heading,
-        speed,
-        city: driver.city,
-      })
-    : null;
+  let record = null;
+  if (driver.isOnline && driver.kycStatus === 'APPROVED') {
+    const upserted = await locationStore.upsertPartnerLocation({
+      driverId: driver.id,
+      userId: driver.userId,
+      lat,
+      lng,
+      categoryId: vehicle.categoryId,
+      categoryName: vehicle.categoryName,
+      heading,
+      speed,
+      city: driver.city,
+    });
+    record = upserted.record;
+    // Presence fan-out only on enter / cell change / category change — not every GPS tick
+    partnerPresence.broadcastAfterUpsert(upserted, io);
+  }
 
   // Presence in Postgres at most ~30s — hot path stays Redis/memory
   await softUpdatePresence(driver.id, lat, lng);
 
   if (rideId) {
+    const prevLive = await locationStore.getRideLocation(rideId);
     await locationStore.setRideLocation(rideId, {
       rideId,
       driverId: driver.id,
@@ -118,6 +126,10 @@ async function ingestPartnerLocation(driver, { lat, lng, heading, speed, rideId:
       lng,
       heading,
       speed,
+      legPolyline: prevLive?.legPolyline || null,
+      legTo: prevLive?.legTo || null,
+      legFromLat: prevLive?.legFromLat,
+      legFromLng: prevLive?.legFromLng,
     });
 
     const sampleKey = `${rideId}:${driver.id}`;
@@ -136,9 +148,14 @@ async function ingestPartnerLocation(driver, { lat, lng, heading, speed, rideId:
         lng,
         heading,
         speed,
+        polyline: prevLive?.legPolyline || null,
         at: new Date().toISOString(),
       });
     }
+
+    refreshRideLegPolyline(rideId, lat, lng, io).catch((e) =>
+      console.warn('[location] leg polyline', rideId, e.message)
+    );
 
     // Fire-and-forget: passenger push once when partner is within N km of pickup
     notifyPartnerNearPickup(rideId, lat, lng).catch((e) =>
@@ -158,14 +175,14 @@ async function ingestPartnerLocation(driver, { lat, lng, heading, speed, rideId:
 }
 
 const NEAR_NOTIFY_STATUSES = ['ASSIGNED', 'DRIVER_ARRIVING'];
+/** Client demand: always notify at 3 km (not mid-trip step spam — one shot per ride). */
+const NEAR_NOTIFY_KM = 3;
 
 /**
- * Once per ride: push the passenger when the assigned partner is within
- * rides.approachNotifyKm (default 3) of the pickup.
+ * Once per ride: push + inbox when the assigned partner enters 3 km of pickup.
  */
 async function notifyPartnerNearPickup(rideId, lat, lng) {
-  const ridesCfg = await settingsService.get('rides');
-  const radiusKm = Math.max(0.5, Number(ridesCfg.approachNotifyKm) || 3);
+  const radiusKm = NEAR_NOTIFY_KM;
   const ride = await prisma.ride.findUnique({
     where: { id: rideId },
     select: {
@@ -173,9 +190,9 @@ async function notifyPartnerNearPickup(rideId, lat, lng) {
       status: true,
       pickupLat: true,
       pickupLng: true,
-      pickupAddress: true,
       partnerNearNotifiedAt: true,
       customer: { select: { userId: true } },
+      category: { select: { slug: true, name: true } },
     },
   });
   if (!ride || ride.partnerNearNotifiedAt) return;
@@ -189,14 +206,94 @@ async function notifyPartnerNearPickup(rideId, lat, lng) {
   });
   if (!claimed.count || !ride.customer?.userId) return;
 
-  const kmLabel = radiusKm === 1 ? '1 km' : `${radiusKm} km`;
+  // Passenger-only — never the assigned partner (even if both apps share a phone).
+  const { t, getUserLocale } = require('../lib/notifyI18n');
+  const locale = await getUserLocale(ride.customer.userId);
   await notificationService.notifyUser(
     ride.customer.userId,
-    'Partner is nearby',
-    `Your partner is within ${kmLabel} of ${ride.pickupAddress || 'pickup'}. Get ready.`,
-    { type: 'RIDE', rideId, status: ride.status, event: 'PARTNER_NEAR' },
-    { channelId: 'rides' }
+    t(locale, 'ride.nearby.title'),
+    t(locale, 'ride.nearby.body'),
+    {
+      type: 'RIDE',
+      rideId,
+      status: ride.status,
+      event: 'PARTNER_NEAR',
+      audience: 'PASSENGER',
+      ...(ride.category?.slug ? { categorySlug: ride.category.slug } : {}),
+      ...(ride.category?.name || ride.category?.slug
+        ? { vehicleCategory: ride.category.name || ride.category.slug }
+        : {}),
+      i18nTitleKey: 'notify.ride.nearby.title',
+      i18nBodyKey: 'notify.ride.nearby.body',
+      i18nVars: {},
+    },
+    { channelId: 'rides', audience: 'PASSENGER' }
   );
+}
+
+async function refreshRideLegPolyline(rideId, lat, lng, io) {
+  const ride = await prisma.ride.findUnique({
+    where: { id: String(rideId) },
+    select: {
+      status: true,
+      type: true,
+      pickupLat: true,
+      pickupLng: true,
+      dropLat: true,
+      dropLng: true,
+      routePolyline: true,
+    },
+  });
+  if (!ride) return;
+
+  const goingToPickup = ['ASSIGNED', 'DRIVER_ARRIVING'].includes(ride.status);
+  let polyline = null;
+  let legTo = null;
+
+  if (ride.status === 'IN_PROGRESS' && ride.routePolyline) {
+    polyline = ride.routePolyline;
+    legTo = 'drop';
+  } else if (goingToPickup && Number.isFinite(ride.pickupLat) && Number.isFinite(ride.pickupLng)) {
+    const prev = lastLegOrigin.get(rideId);
+    const movedM = prev ? haversineKm(prev.lat, prev.lng, lat, lng) * 1000 : Infinity;
+    if (prev?.polyline && movedM < LEG_POLY_REFRESH_M) {
+      polyline = prev.polyline;
+    } else {
+      const road = await routeService.estimateTripRoute(
+        { lat, lng },
+        { lat: ride.pickupLat, lng: ride.pickupLng },
+        ride.type
+      );
+      polyline = road?.polyline || prev?.polyline || null;
+      if (polyline) lastLegOrigin.set(rideId, { lat, lng, polyline });
+    }
+    legTo = 'pickup';
+  }
+
+  const live = (await locationStore.getRideLocation(rideId)) || { rideId, lat, lng };
+  await locationStore.setRideLocation(rideId, {
+    ...live,
+    rideId,
+    lat,
+    lng,
+    legPolyline: polyline,
+    legTo,
+    legFromLat: lat,
+    legFromLng: lng,
+  });
+
+  if (io && polyline) {
+    io.to(`ride:${rideId}`).emit('ride:location', {
+      rideId,
+      lat,
+      lng,
+      heading: live.heading,
+      speed: live.speed,
+      polyline,
+      legTo,
+      at: new Date().toISOString(),
+    });
+  }
 }
 
 module.exports = {

@@ -16,12 +16,15 @@ const SEND_WINDOW_SEC = 15 * 60;
 const VERIFY_MAX_ATTEMPTS = 5;
 
 async function saveAndSend(phone, role = 'CUSTOMER') {
-  const rlKey = `otp:rl:${phone}`;
+  // Limit per phone + purpose so Aadhaar OTP does not block PAN (and vice versa)
+  const rlKey = `otp:rl:${phone}:${role || 'CUSTOMER'}`;
   const sends = await redis.incr(rlKey, SEND_WINDOW_SEC);
   if (sends > SEND_LIMIT) {
-    const wait = await redis.ttl(rlKey);
-    const err = new Error(`Too many OTP requests. Try again in ${Math.max(wait, 1)}s`);
-    err.status = 429;
+    const wait = Math.max(await redis.ttl(rlKey), 1);
+    const err = Object.assign(
+      new Error(`Too many OTP requests. Try again in ${wait}s`),
+      { status: 429, code: 'RATE_LIMITED', vars: { seconds: wait } }
+    );
     throw err;
   }
 
@@ -85,9 +88,7 @@ async function verify(phone, code) {
   // Only the latest code sent to this number is valid, and only from Redis (no database fallback)
   const stored = await redis.getJson(`otp:${phone}`);
   if (!stored?.codeHash || !safeEqual(stored.codeHash, hashCode(phone, code))) {
-    const err = new Error('Invalid or expired OTP');
-    err.status = 400;
-    throw err;
+    throw require('../lib/i18n').appError('INVALID_OTP', 400);
   }
 
   await redis.del(`otp:${phone}`);

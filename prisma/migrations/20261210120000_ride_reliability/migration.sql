@@ -1,0 +1,16 @@
+-- Ride reliability: fault-based cancel fees + partner/passenger strikes
+
+ALTER TYPE "WalletTxnType" ADD VALUE IF NOT EXISTS 'CANCEL_FEE';
+ALTER TYPE "WalletTxnType" ADD VALUE IF NOT EXISTS 'RELIABILITY_PENALTY';
+
+ALTER TABLE "Driver"
+  ADD COLUMN IF NOT EXISTS "reliabilityStrikes" INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS "reliabilityBlockedUntil" TIMESTAMP(3);
+
+ALTER TABLE "Customer"
+  ADD COLUMN IF NOT EXISTS "reliabilityStrikes" INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE "Ride"
+  ADD COLUMN IF NOT EXISTS "cancelFault" TEXT,
+  ADD COLUMN IF NOT EXISTS "cancelFeeAmt" DOUBLE PRECISION NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS "enRouteAt" TIMESTAMP(3);

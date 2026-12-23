@@ -1,4 +1,5 @@
 const express = require('express');
+const config = require('../config');
 const prisma = require('../config/db');
 const reader = require('../config/dbRead');
 const kycService = require('../services/kycService');
@@ -18,6 +19,8 @@ const fares = require('../lib/fares');
 const { validateSetting } = require('../lib/settingsValidation');
 const { maskContactsUnlessAllowed } = require('../lib/mask');
 const { authenticate, requirePermission: need } = require('../middleware/auth');
+const { adminDriver, adminCustomer } = require('../utils/aadhaar');
+const { maskPhone } = require('../lib/mask');
 
 const router = express.Router();
 router.use(authenticate, need(), maskContactsUnlessAllowed);
@@ -136,7 +139,7 @@ router.get('/attention', need('dashboard.view', 'rides.view'), async (req, res, 
         title: r.driver?.lastLocationAt
           ? `Partner GPS silent for ${Math.round((now - r.driver.lastLocationAt.getTime()) / 60000)} min`
           : 'Partner GPS never received',
-        sub: `${r.driver?.user?.name || 'Partner'} · ${r.driver?.user?.phone || ''} · ${r.status.toLowerCase().replace(/_/g, ' ')}`,
+        sub: `${r.driver?.user?.name || 'Partner'} · ${maskPhone(r.driver?.user?.phone) || '—'} · ${r.status.toLowerCase().replace(/_/g, ' ')}`,
         link: '/rides',
       })),
       ...routeStale.map((t) => ({
@@ -146,10 +149,11 @@ router.get('/attention', need('dashboard.view', 'rides.view'), async (req, res, 
         title: t.lastLocationAt
           ? `Route trip GPS silent for ${Math.round((now - t.lastLocationAt.getTime()) / 60000)} min`
           : 'Route trip running without GPS',
-        sub: `${t.driver?.user?.name || 'Partner'} · ${t.driver?.user?.phone || ''}${t.delayMin ? ` · ${t.delayMin} min late` : ''}`,
+        sub: `${t.driver?.user?.name || 'Partner'} · ${maskPhone(t.driver?.user?.phone) || '—'}${t.delayMin ? ` · ${t.delayMin} min late` : ''}`,
         link: '/route-trips',
       })),
     ];
+    // Phones are already masked in `sub` so contacts.view cannot re-expand them from this string
     return success(res, items);
   } catch (e) {
     next(e);
@@ -188,7 +192,7 @@ router.get('/customers', need('customers.view'), async (req, res, next) => {
       orderBy: { createdAt: 'desc' },
       take: limitOf(req),
     });
-    return success(res, customers);
+    return success(res, customers.map(adminCustomer));
   } catch (e) {
     next(e);
   }
@@ -207,13 +211,15 @@ router.get('/drivers', need('drivers.view', 'kyc.view'), async (req, res, next) 
     });
     const docs = req.can('kyc.documents');
     const out = await Promise.all(
-      drivers.map(async (d) => ({
-        ...d,
-        bankAccountNo: withdrawalService.maskAccount(d.bankAccountNo),
-        kycDocuments: docs
-          ? await kycService.withViewUrls(d.kycDocuments)
-          : d.kycDocuments.map((doc) => ({ ...doc, fileUrl: null })),
-      }))
+      drivers.map(async (d) =>
+        adminDriver({
+          ...d,
+          bankAccountNo: withdrawalService.maskAccount(d.bankAccountNo),
+          kycDocuments: docs
+            ? await kycService.withViewUrls(d.kycDocuments)
+            : d.kycDocuments.map((doc) => ({ ...doc, fileUrl: null })),
+        })
+      )
     );
     return success(res, out);
   } catch (e) {
@@ -234,11 +240,14 @@ router.get('/drivers/:id', need('drivers.view', 'kyc.view'), async (req, res, ne
     });
     if (!driver) return fail(res, 'Driver not found', 404);
     const docs = req.can('kyc.documents');
-    return success(res, {
-      ...driver,
-      bankAccountNo: withdrawalService.maskAccount(driver.bankAccountNo),
-      kycDocuments: docs ? await kycService.withViewUrls(driver.kycDocuments) : [],
-    });
+    return success(
+      res,
+      adminDriver({
+        ...driver,
+        bankAccountNo: withdrawalService.maskAccount(driver.bankAccountNo),
+        kycDocuments: docs ? await kycService.withViewUrls(driver.kycDocuments) : [],
+      })
+    );
   } catch (e) {
     next(e);
   }
@@ -264,7 +273,14 @@ router.post('/drivers/:id/documents/viewed', need('kyc.documents'), async (req, 
 router.post('/drivers/:id/kyc', need('kyc.review'), async (req, res, next) => {
   try {
     const driver = await kycService.reviewKyc(req.params.id, req.body || {}, req);
-    return success(res, driver, 'KYC updated');
+    return success(
+      res,
+      adminDriver({
+        ...driver,
+        bankAccountNo: withdrawalService.maskAccount(driver.bankAccountNo),
+      }),
+      'KYC updated'
+    );
   } catch (e) {
     next(e);
   }
@@ -513,23 +529,150 @@ router.post('/rides/:id/waive-commission', need('rides.refund'), async (req, res
 
 // ---------- Messaging ----------
 
+const NOTIFY_TYPES = new Set(['BROADCAST', 'OFFER', 'WALLET', 'RIDE']);
+
+/** Stock CDNs hotlink-block Google/FCM — shade image never appears even though inbox preview works. */
+const BLOCKED_PUSH_IMAGE_HOST =
+  /(?:^|\.)(shutterstock|gettyimages|istockphoto|adobe\.com|alamy|dreamstime|depositphotos)\./i;
+
+function isOurNotifyImageUrl(s) {
+  try {
+    const u = new URL(s);
+    const base = new URL(config.publicApiUrl);
+    return u.origin === base.origin && u.pathname.startsWith('/api/public/notify-images/');
+  } catch {
+    return false;
+  }
+}
+
+function normalizePushImageUrl(raw) {
+  const s = raw != null ? String(raw).trim() : '';
+  if (!s) return null;
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    const err = Object.assign(new Error('Image URL is not valid'), { status: 400 });
+    throw err;
+  }
+  const https = parsed.protocol === 'https:';
+  const ourDev = isOurNotifyImageUrl(s);
+  // Production / FCM: HTTPS. Dev: allow our public notify proxy over LAN http.
+  if (!https && !ourDev) {
+    const err = Object.assign(new Error('Image URL must be HTTPS (or an uploaded Path Mitra notify image)'), {
+      status: 400,
+    });
+    throw err;
+  }
+  if (BLOCKED_PUSH_IMAGE_HOST.test(parsed.hostname)) {
+    const err = Object.assign(
+      new Error(
+        'This image host blocks FCM downloads (Shutterstock/Getty/…). Upload a WebP under 200 KB instead.'
+      ),
+      { status: 400 }
+    );
+    throw err;
+  }
+  return s;
+}
+
+function buildNotifyData(body = {}) {
+  const type = String(body.type || 'BROADCAST').toUpperCase();
+  if (!NOTIFY_TYPES.has(type)) {
+    const err = Object.assign(new Error('type must be BROADCAST, OFFER, WALLET or RIDE'), { status: 400 });
+    throw err;
+  }
+  const imageUrl = normalizePushImageUrl(body.imageUrl);
+  const couponCode = body.couponCode ? String(body.couponCode).trim().toUpperCase().slice(0, 32) : null;
+  const data = {
+    type,
+    ...(imageUrl && (type === 'OFFER' || type === 'BROADCAST') ? { imageUrl } : {}),
+    ...(type === 'OFFER' && couponCode ? { couponCode } : {}),
+  };
+  return { type, data, imageUrl: data.imageUrl || null, couponCode };
+}
+
+/** Push + inbox to one user (by userId or 10-digit phone) */
+router.post('/notifications/send', need('notifications.broadcast'), async (req, res, next) => {
+  try {
+    const title = String(req.body?.title || '').trim().slice(0, 80);
+    const body = String(req.body?.body || '').trim().slice(0, 240);
+    if (!title || !body) return fail(res, 'title and body are required');
+
+    let user = null;
+    if (req.body?.userId) {
+      user = await prisma.user.findUnique({
+        where: { id: String(req.body.userId) },
+        select: { id: true, phone: true, name: true, role: true, fcmToken: true, isActive: true },
+      });
+    } else if (req.body?.phone) {
+      const digits = String(req.body.phone).replace(/\D/g, '').slice(-10);
+      if (digits.length !== 10) return fail(res, 'Enter a valid 10-digit mobile number');
+      user = await prisma.user.findFirst({
+        where: { phone: { endsWith: digits }, role: { in: ['CUSTOMER', 'DRIVER'] } },
+        select: { id: true, phone: true, name: true, role: true, fcmToken: true, isActive: true },
+        orderBy: { updatedAt: 'desc' },
+      });
+    } else {
+      return fail(res, 'userId or phone is required');
+    }
+    if (!user) return fail(res, 'User not found', 404);
+    if (!user.isActive) return fail(res, 'User account is inactive', 400);
+
+    const { type, data, imageUrl, couponCode } = buildNotifyData(req.body);
+    const channelId = type === 'OFFER' ? 'offers' : type === 'RIDE' ? 'rides' : 'default';
+    await notificationService.notifyUser(user.id, title, body, data, { channelId, imageUrl: imageUrl || undefined });
+
+    await auditService.record(req, {
+      action: 'NOTIFY_USER',
+      entity: 'Notification',
+      meta: {
+        userId: user.id,
+        phone: user.phone,
+        role: user.role,
+        title,
+        body,
+        type,
+        imageUrl,
+        couponCode,
+        hasToken: !!user.fcmToken,
+      },
+    });
+    return success(
+      res,
+      { sent: 1, userId: user.id, phone: user.phone, role: user.role, hasToken: !!user.fcmToken, type },
+      user.fcmToken ? 'Notification queued for device + inbox' : 'Saved to inbox (no device push token registered)'
+    );
+  } catch (e) {
+    next(e);
+  }
+});
+
 /** Push + inbox message to all customers or partners */
 router.post('/notifications/broadcast', need('notifications.broadcast'), async (req, res, next) => {
   try {
-    const { role, title, body } = req.body || {};
+    const { role } = req.body || {};
+    const title = String(req.body?.title || '').trim().slice(0, 80);
+    const body = String(req.body?.body || '').trim().slice(0, 240);
     if (!['CUSTOMER', 'DRIVER'].includes(role) || !title || !body) {
       return fail(res, 'role (CUSTOMER|DRIVER), title and body are required');
     }
+    const { type, data, imageUrl, couponCode } = buildNotifyData(req.body);
     const users = await prisma.user.findMany({ where: { role, isActive: true }, select: { id: true } });
     const ids = users.map((u) => u.id);
     for (let i = 0; i < ids.length; i += 500) {
       await prisma.notification.createMany({
-        data: ids.slice(i, i + 500).map((userId) => ({ userId, title, body, data: { type: 'BROADCAST' } })),
+        data: ids.slice(i, i + 500).map((userId) => ({ userId, title, body, data })),
       });
     }
-    notificationService.pushMany(ids, title, body, { type: 'BROADCAST' }).catch(() => {});
-    await auditService.record(req, { action: 'BROADCAST', entity: 'Notification', meta: { role, title, body, count: ids.length } });
-    return success(res, { sent: ids.length }, 'Broadcast queued');
+    const channelId = type === 'OFFER' ? 'offers' : 'default';
+    notificationService.pushMany(ids, title, body, data, { imageUrl: imageUrl || undefined, channelId }).catch(() => {});
+    await auditService.record(req, {
+      action: 'BROADCAST',
+      entity: 'Notification',
+      meta: { role, title, body, type, imageUrl, couponCode, count: ids.length },
+    });
+    return success(res, { sent: ids.length, type }, 'Broadcast queued');
   } catch (e) {
     next(e);
   }
@@ -771,6 +914,9 @@ router.patch('/complaints/:id', need('complaints.handle'), async (req, res, next
         .notifyUser(complaint.userId, 'Support ticket resolved', adminNotes || complaint.subject, {
           type: 'COMPLAINT',
           complaintId: complaint.id,
+          i18nTitleKey: 'notify.support.resolved.title',
+          i18nBodyKey: 'notify.support.resolved.body',
+          i18nVars: { message: adminNotes || complaint.subject || '' },
         })
         .catch(() => {});
     }

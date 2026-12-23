@@ -198,13 +198,19 @@ function routeCounterparties(trip, raisedByUserId) {
 }
 
 async function alertContacts(incident, user, snapshot, counterpartyUserIds = []) {
-  const [contacts, safety, counterparties] = await Promise.all([
-    prisma.emergencyContact.findMany({ where: { userId: user.id } }),
+  const [contacts, safety, counterparties, customer] = await Promise.all([
+    prisma.emergencyContact.findMany({
+      where: { userId: user.id, shareTripUpdates: true },
+    }),
     settingsService.get('safety'),
     counterpartyUserIds.length
       ? prisma.user.findMany({ where: { id: { in: counterpartyUserIds } }, select: { id: true, phone: true, name: true } })
       : Promise.resolve([]),
+    prisma.customer.findUnique({ where: { userId: user.id }, select: { shareTripStatus: true } }),
   ]);
+  // Global ride-pref kill switch: shareTripStatus === false → skip contact SMS
+  const allowShare = customer?.shareTripStatus !== false;
+  const alertList = allowShare ? contacts : [];
   const where = mapsLink(incident.lat, incident.lng);
   const plate = snapshot.vehicle?.plateNumber ? ` Vehicle ${snapshot.vehicle.plateNumber}.` : '';
   const who = `${user.name || 'A Path Mitra user'} (${user.phone})`;
@@ -212,7 +218,7 @@ async function alertContacts(incident, user, snapshot, counterpartyUserIds = [])
   const forDesk = `[Path Mitra SOS ${incident.number}] ${who}, ${user.role === 'DRIVER' ? 'partner' : 'passenger'}.${where ? ` ${where}` : ''}${plate}`;
   const forCounterparty = `Path Mitra SOS: the other person on your trip pressed the emergency button.${where ? ` Location: ${where}` : ''} Stay safe and dial 112 if needed.`;
   const jobs = [
-    ...contacts.map((c) => smsService.sendText(c.phone, forContacts)),
+    ...alertList.map((c) => smsService.sendText(c.phone, forContacts)),
     ...(Array.isArray(safety.onCallPhones) ? safety.onCallPhones : []).map((p) => smsService.sendText(p, forDesk)),
     ...counterparties.filter((u) => u.phone).map((u) => smsService.sendText(u.phone, forCounterparty)),
   ];
@@ -223,13 +229,20 @@ async function alertContacts(incident, user, snapshot, counterpartyUserIds = [])
         u.id,
         'SOS on your trip',
         'The other person pressed the emergency button. Safety team has been alerted.',
-        { type: 'SOS', incidentId: incident.id, number: incident.number },
+        {
+          type: 'SOS',
+          incidentId: incident.id,
+          number: incident.number,
+          i18nTitleKey: 'notify.sos.counterparty.title',
+          i18nBodyKey: 'notify.sos.counterparty.body',
+          i18nVars: {},
+        },
         { channelId: 'rides' }
       )
     )
   );
   return {
-    contacts: contacts.length,
+    contacts: alertList.length,
     onCall: (Array.isArray(safety.onCallPhones) ? safety.onCallPhones : []).length,
     counterparties: counterparties.length,
     failed: results.filter((r) => r.status === 'rejected').length,
@@ -335,18 +348,45 @@ async function listContacts(user) {
   return prisma.emergencyContact.findMany({ where: { userId: user.id }, orderBy: { createdAt: 'asc' } });
 }
 
-async function addContact(user, { name, phone }) {
+async function addContact(user, { name, phone, shareTripUpdates }) {
   const n = String(name || '').trim().slice(0, 60);
   if (!n) throw bad('Enter a name');
   const p = cleanPhone(phone);
   if (p === String(user.phone).slice(-10)) throw bad('Add someone other than yourself');
   const count = await prisma.emergencyContact.count({ where: { userId: user.id } });
   if (count >= MAX_CONTACTS) throw bad(`You can add up to ${MAX_CONTACTS} emergency contacts`);
+  const share = shareTripUpdates === undefined ? true : Boolean(shareTripUpdates);
   return prisma.emergencyContact.upsert({
     where: { userId_phone: { userId: user.id, phone: p } },
-    create: { userId: user.id, name: n, phone: p },
-    update: { name: n },
+    create: { userId: user.id, name: n, phone: p, shareTripUpdates: share },
+    update: { name: n, shareTripUpdates: share },
   });
+}
+
+async function updateContact(user, id, patch = {}) {
+  const existing = await prisma.emergencyContact.findFirst({ where: { id, userId: user.id } });
+  if (!existing) throw bad('Contact not found', 404);
+  const data = {};
+  if (patch.name !== undefined) {
+    const n = String(patch.name || '').trim().slice(0, 60);
+    if (!n) throw bad('Enter a name');
+    data.name = n;
+  }
+  if (patch.phone !== undefined) {
+    const p = cleanPhone(patch.phone);
+    if (p === String(user.phone).slice(-10)) throw bad('Add someone other than yourself');
+    data.phone = p;
+  }
+  if (patch.shareTripUpdates !== undefined) {
+    data.shareTripUpdates = Boolean(patch.shareTripUpdates);
+  }
+  if (!Object.keys(data).length) return existing;
+  try {
+    return await prisma.emergencyContact.update({ where: { id }, data });
+  } catch (e) {
+    if (e.code === 'P2002') throw bad('That phone is already in your contacts');
+    throw e;
+  }
 }
 
 async function removeContact(user, id) {
@@ -394,7 +434,10 @@ async function incidentDetail(id) {
     const trip = await prisma.routeTrip.findUnique({ where: { id: incident.routeTripId }, select: { currentLat: true, currentLng: true, lastLocationAt: true } });
     if (trip?.currentLat != null) liveVehicle = { lat: trip.currentLat, lng: trip.currentLng, at: trip.lastLocationAt };
   }
-  const contacts = await prisma.emergencyContact.findMany({ where: { userId: incident.raisedById }, select: { name: true, phone: true } });
+  const contacts = await prisma.emergencyContact.findMany({
+    where: { userId: incident.raisedById },
+    select: { name: true, phone: true, shareTripUpdates: true },
+  });
   return {
     ...incident,
     assignee: incident.assignedTo ? who[incident.assignedTo] || null : null,
@@ -453,6 +496,7 @@ module.exports = {
   activeFor,
   listContacts,
   addContact,
+  updateContact,
   removeContact,
   listIncidents,
   incidentDetail,

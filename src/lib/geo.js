@@ -25,6 +25,95 @@ function haversineKm(lat1, lng1, lat2, lng2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+/**
+ * Decode Google encoded polyline → [{ lat, lng }, ...]
+ * @see https://developers.google.com/maps/documentation/utilities/polylinealgorithm
+ */
+function decodePolyline(encoded) {
+  if (!encoded || typeof encoded !== 'string') return [];
+  const coords = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  while (index < encoded.length) {
+    let b;
+    let shift = 0;
+    let result = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+    shift = 0;
+    result = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+    coords.push({ lat: lat / 1e5, lng: lng / 1e5 });
+  }
+  return coords;
+}
+
+/**
+ * Closest point on segment A→B to P (planar approx OK at city scale).
+ * Returns { lat, lng, t } where t∈[0,1] is progress along the segment.
+ */
+function closestPointOnSegment(p, a, b) {
+  const ax = a.lng;
+  const ay = a.lat;
+  const bx = b.lng;
+  const by = b.lat;
+  const px = p.lng;
+  const py = p.lat;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 < 1e-18 ? 0 : ((px - ax) * dx + (py - ay) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  return { lat: ay + t * dy, lng: ax + t * dx, t };
+}
+
+/**
+ * Distance (km) from a point to a polyline, plus progress 0..1 along the path.
+ * @param {{lat:number,lng:number}} point
+ * @param {Array<{lat:number,lng:number}>} path
+ */
+function distanceToPolylineKm(point, path) {
+  if (!point || !Array.isArray(path) || path.length < 2) {
+    return { distanceKm: Infinity, progress: 0, closest: null };
+  }
+  let bestDist = Infinity;
+  let bestClosest = null;
+  let bestProgress = 0;
+  let cum = 0;
+  const segLens = [];
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const len = haversineKm(path[i].lat, path[i].lng, path[i + 1].lat, path[i + 1].lng);
+    segLens.push(len);
+    cum += len;
+  }
+  const total = cum || 1;
+  let traveled = 0;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const a = path[i];
+    const b = path[i + 1];
+    const closest = closestPointOnSegment(point, a, b);
+    const d = haversineKm(point.lat, point.lng, closest.lat, closest.lng);
+    const progress = (traveled + closest.t * segLens[i]) / total;
+    if (d < bestDist) {
+      bestDist = d;
+      bestClosest = closest;
+      bestProgress = progress;
+    }
+    traveled += segLens[i];
+  }
+  return { distanceKm: bestDist, progress: bestProgress, closest: bestClosest };
+}
+
 function etaMinutesFromKm(distanceKm, rideType = 'CITY_RIDE', roadFactor = DEFAULT_ROAD_FACTOR) {
   const speed = AVG_CITY_SPEED_KMH[rideType] || AVG_CITY_SPEED_KMH.DEFAULT;
   const roadKm = Number(distanceKm) * roadFactor;
@@ -38,8 +127,7 @@ function etaMinutesFromKm(distanceKm, rideType = 'CITY_RIDE', roadFactor = DEFAU
 function adaptivePingSeconds({ isOnline, onTrip, speedMps = 0, status } = {}) {
   if (!isOnline) return 60;
   if (onTrip || ['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS'].includes(status)) {
-    if (speedMps < 1) return 20;
-    return 4;
+    return 2;
   }
   // Idle online
   if (speedMps < 1) return 25;
@@ -50,12 +138,15 @@ function adaptivePingSeconds({ isOnline, onTrip, speedMps = 0, status } = {}) {
 const LOCATION_DB_SAMPLE_MS = 30_000;
 
 /** Min gap between accepted partner location writes to hot store (ms). */
-const LOCATION_HOT_MIN_MS = 2_500;
+const LOCATION_HOT_MIN_MS = 1_500;
 
 module.exports = {
   AVG_CITY_SPEED_KMH,
   DEFAULT_ROAD_FACTOR,
   haversineKm,
+  decodePolyline,
+  closestPointOnSegment,
+  distanceToPolylineKm,
   etaMinutesFromKm,
   adaptivePingSeconds,
   LOCATION_DB_SAMPLE_MS,

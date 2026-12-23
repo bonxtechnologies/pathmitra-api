@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const prisma = require('../config/db');
 const config = require('../config');
 const breaker = require('../lib/breaker');
+const { normalizePhone } = require('../utils/phone');
 
 let razorpay = null;
 if (config.razorpay.keyId && config.razorpay.keySecret) {
@@ -16,6 +17,70 @@ const isLive = () => !!razorpay;
 
 function bad(message, status = 400) {
   return Object.assign(new Error(message), { status });
+}
+
+/**
+ * Create or reuse a Razorpay customer for Standard Checkout saved cards.
+ * Returns customer id or null when Razorpay is not configured.
+ */
+async function ensureRazorpayCustomer(userId) {
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) throw bad('User not found', 404);
+  if (user.razorpayCustomerId) return user.razorpayCustomerId;
+  if (!razorpay) return null;
+
+  const contact = normalizePhone(user.phone) || undefined;
+  const payload = {
+    name: (user.name && String(user.name).trim()) || 'Path Mitra Rider',
+    notes: { userId },
+    fail_existing: 0,
+  };
+  if (contact) payload.contact = contact;
+  if (user.email) payload.email = user.email;
+
+  const customer = await breaker.razorpay(() => razorpay.customers.create(payload));
+  const customerId = customer?.id;
+  if (!customerId) return null;
+
+  try {
+    await prisma.user.update({
+      where: { id: userId },
+      data: { razorpayCustomerId: customerId },
+    });
+  } catch (e) {
+    // Unique race: another request saved a customer id — reuse it
+    if (e.code === 'P2002') {
+      const again = await prisma.user.findUnique({ where: { id: userId }, select: { razorpayCustomerId: true } });
+      return again?.razorpayCustomerId || customerId;
+    }
+    throw e;
+  }
+  return customerId;
+}
+
+/** Tokenised cards saved on the Razorpay customer (never stores PAN). */
+async function listSavedCards(userId) {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { razorpayCustomerId: true },
+  });
+  if (!user?.razorpayCustomerId || !razorpay) return [];
+
+  try {
+    const res = await breaker.razorpay(() => razorpay.customers.fetchTokens(user.razorpayCustomerId));
+    const items = Array.isArray(res?.items) ? res.items : [];
+    return items
+      .filter((t) => t && (t.method === 'card' || t.card) && t.id)
+      .map((t) => ({
+        id: t.id,
+        brand: t.card?.network || t.card?.issuer || 'Card',
+        last4: t.card?.last4 || '••••',
+        type: t.card?.type || null,
+      }));
+  } catch (e) {
+    console.warn('[razorpay] listSavedCards failed:', e.message);
+    return [];
+  }
 }
 
 function safeEqual(a, b) {
@@ -39,7 +104,14 @@ function verifyWebhookSignature(rawBody, signature) {
 }
 
 async function createTopupOrder(userId, amount) {
-  if (amount > 50000) throw bad('Maximum top-up is ₹50,000');
+  const max = config.wallet?.topupMax || 50000;
+  if (amount > max) throw bad(`Maximum top-up is ₹${max.toLocaleString('en-IN')}`);
+  let customerId = null;
+  try {
+    customerId = await ensureRazorpayCustomer(userId);
+  } catch (e) {
+    console.warn('[razorpay] ensure customer skipped:', e.message);
+  }
   const payment = await prisma.payment.create({
     data: {
       userId,
@@ -50,7 +122,7 @@ async function createTopupOrder(userId, amount) {
   });
 
   if (!razorpay) {
-    if (config.isProd) throw bad('Payments are not configured', 503);
+    if (config.isProd || !config.allowPaymentSimulation) throw bad('Payments are not configured', 503);
     const mockOrderId = `order_dev_${payment.id.slice(0, 8)}`;
     await prisma.payment.update({
       where: { id: payment.id },
@@ -63,6 +135,7 @@ async function createTopupOrder(userId, amount) {
       currency: 'INR',
       keyId: 'rzp_test_dev',
       mock: true,
+      customerId: null,
       checkoutUrl: `${config.publicApiUrl}/api/payments/checkout/${payment.id}`,
     };
   }
@@ -72,7 +145,7 @@ async function createTopupOrder(userId, amount) {
       amount: Math.round(amount * 100),
       currency: 'INR',
       receipt: payment.id,
-      notes: { userId, purpose: 'WALLET_TOPUP' },
+      notes: { userId, purpose: 'WALLET_TOPUP', ...(customerId ? { customerId } : {}) },
     })
   );
 
@@ -87,6 +160,7 @@ async function createTopupOrder(userId, amount) {
     amount,
     currency: 'INR',
     keyId: config.razorpay.keyId,
+    customerId: customerId || null,
     checkoutUrl: `${config.publicApiUrl}/api/payments/checkout/${payment.id}`,
   };
 }
@@ -97,7 +171,12 @@ async function createTopupOrder(userId, amount) {
  * Safe under retries: unique TOPUP reference = payment.id; also repairs orphan SUCCESS without credit.
  */
 async function settleSuccess(payment, razorpayPaymentId, razorpaySignature) {
+  if (payment.purpose !== 'WALLET_TOPUP') {
+    throw bad('Only wallet top-ups can credit the wallet', 400);
+  }
   const walletService = require('./walletService');
+  const { t, getUserLocale } = require('../lib/notifyI18n');
+  const locale = await getUserLocale(payment.userId);
   return prisma.$transaction(async (tx) => {
     const claimed = await tx.payment.updateMany({
       where: { id: payment.id, status: 'PENDING' },
@@ -114,15 +193,21 @@ async function settleSuccess(payment, razorpayPaymentId, razorpaySignature) {
           payment.amount,
           'TOPUP',
           null,
-          `Razorpay top-up ${razorpayPaymentId || payment.razorpayOrderId}`,
+          'Added via UPI',
           null,
           null,
           {
             reference: payment.id,
             notify: {
-              title: 'Wallet topped up',
-              body: `₹${payment.amount} added to your wallet.`,
-              data: { type: 'WALLET', paymentId: payment.id },
+              title: t(locale, 'wallet.topup.title'),
+              body: t(locale, 'wallet.topup.body', { amount: payment.amount }),
+              data: {
+                type: 'WALLET',
+                paymentId: payment.id,
+                i18nTitleKey: 'notify.wallet.topup.title',
+                i18nBodyKey: 'notify.wallet.topup.body',
+                i18nVars: { amount: payment.amount },
+              },
             },
           }
         );
@@ -154,6 +239,7 @@ async function claimWebhookEvent(event) {
 async function confirmTopup(userId, { paymentId, razorpayOrderId, razorpayPaymentId, razorpaySignature }) {
   const payment = await prisma.payment.findUnique({ where: { id: paymentId } });
   if (!payment || payment.userId !== userId) throw bad('Invalid payment');
+  if (payment.purpose !== 'WALLET_TOPUP') throw bad('Invalid payment');
   if (payment.status === 'SUCCESS') {
     const wallet = await prisma.wallet.findUnique({ where: { userId } });
     return { success: true, amount: payment.amount, balance: wallet?.balance ?? null, alreadyCredited: true };
@@ -165,7 +251,7 @@ async function confirmTopup(userId, { paymentId, razorpayOrderId, razorpayPaymen
     if (orderId !== payment.razorpayOrderId || !verifyCheckoutSignature(orderId, razorpayPaymentId, razorpaySignature)) {
       throw bad('Payment verification failed');
     }
-  } else if (config.isProd) {
+  } else if (config.isProd || !config.allowPaymentSimulation) {
     throw bad('Payments are not configured', 503);
   }
 
@@ -196,15 +282,20 @@ async function handleWebhook(event) {
     const entity = event?.payload?.payment?.entity;
     const orderId = entity?.order_id || event?.payload?.order?.entity?.id;
     if (orderId) {
-      const payment = await prisma.payment.findFirst({ where: { razorpayOrderId: orderId } });
+      const payment = await prisma.payment.findFirst({
+        where: { razorpayOrderId: orderId, purpose: { in: ['WALLET_TOPUP', 'ROUTE_PREPAID', 'CORRIDOR_PREPAID'] } },
+      });
       if (payment) {
         if (['payment.captured', 'order.paid'].includes(event.event)) {
-          if (entity?.amount && Math.round(payment.amount * 100) !== Number(entity.amount)) {
-            console.error('[razorpay] amount mismatch', orderId);
-            result = { ignored: true };
-          } else {
+          if (entity?.amount == null || Math.round(payment.amount * 100) !== Number(entity.amount)) {
+            console.error('[razorpay] amount missing or mismatch', orderId);
+            result = { ignored: true, reason: 'amount_mismatch' };
+          } else if (payment.purpose === 'WALLET_TOPUP') {
             await settleSuccess(payment, entity?.id || null, null);
             result = { settled: true };
+          } else {
+            await require('./prepaidPayService').settlePrepaid(payment, entity?.id || null, null);
+            result = { settled: true, prepaid: true };
           }
         } else if (event.event === 'payment.failed') {
           await prisma.payment.updateMany({ where: { id: payment.id, status: 'PENDING' }, data: { status: 'FAILED' } });
@@ -220,7 +311,13 @@ async function handleWebhook(event) {
 }
 
 async function getPaymentForCheckout(paymentId) {
-  return prisma.payment.findUnique({ where: { id: paymentId } });
+  const payment = await prisma.payment.findUnique({ where: { id: paymentId } });
+  if (!payment) return null;
+  const user = await prisma.user.findUnique({
+    where: { id: payment.userId },
+    select: { name: true, phone: true, email: true, razorpayCustomerId: true },
+  });
+  return { ...payment, user };
 }
 
 /**
@@ -241,7 +338,7 @@ async function recheckTopup(paymentId) {
   const captured = items.find((p) => p.status === 'captured' && Number(p.amount) === expected);
   if (captured) {
     const out = await settleSuccess(payment, captured.id, null);
-    return { status: 'SUCCESS', credited: true, amount: out.amount };
+    return { status: 'SUCCESS', credited: true, amount: out.amount, balance: out.balance };
   }
   const failed = items.length > 0 && items.every((p) => p.status === 'failed');
   if (failed && payment.status === 'PENDING') {
@@ -251,8 +348,163 @@ async function recheckTopup(paymentId) {
   return { status: payment.status, credited: false, razorpay: items.map((p) => p.status) };
 }
 
+const UPI_APP_ALIASES = new Set(['gpay', 'google_pay', 'phonepe', 'paytm', 'upi']);
+
+/**
+ * Create wallet top-up + Razorpay S2S UPI Intent (no hosted checkout / WebView).
+ * App opens `intentUrl` in GPay/PhonePe/etc., then polls `pollTopupStatus`.
+ */
+async function createUpiIntentTopup(userId, amount, preferApp = 'upi') {
+  const max = config.wallet?.topupMax || 50000;
+  if (amount > max) throw bad(`Maximum top-up is ₹${max.toLocaleString('en-IN')}`);
+  const app = UPI_APP_ALIASES.has(String(preferApp || '').toLowerCase())
+    ? String(preferApp).toLowerCase()
+    : 'upi';
+
+  const order = await createTopupOrder(userId, amount);
+  if (order.mock) {
+    return {
+      paymentId: order.paymentId,
+      orderId: order.orderId,
+      amount: order.amount,
+      mock: true,
+      preferApp: app,
+      intentUrl: null,
+      razorpayPaymentId: null,
+    };
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { phone: true, email: true, name: true },
+  });
+  const contact = normalizePhone(user?.phone);
+  if (!contact || contact.length < 10) {
+    throw bad('Add a valid mobile number to your profile to pay with UPI', 400);
+  }
+  const email =
+    (user?.email && String(user.email).includes('@') && user.email) ||
+    `${contact}@pathmitra.payer`;
+
+  const auth = Buffer.from(`${config.razorpay.keyId}:${config.razorpay.keySecret}`).toString('base64');
+  const body = {
+    amount: Math.round(amount * 100),
+    currency: 'INR',
+    order_id: order.orderId,
+    email,
+    contact,
+    method: 'upi',
+    description: 'Path Mitra wallet top-up',
+    notes: { userId, purpose: 'WALLET_TOPUP', paymentId: order.paymentId, preferApp: app },
+    upi: { flow: 'intent', expiry_time: 10 },
+  };
+
+  const res = await breaker.fetch(
+    'razorpay',
+    'https://api.razorpay.com/v1/payments/create/upi',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${auth}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    },
+    15000
+  );
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const desc = String(json?.error?.description || json?.message || '');
+    // Standard Checkout keys often cannot call S2S Intent until Razorpay enables it
+    const s2sMissing =
+      /not found on the server/i.test(desc) ||
+      /not enabled/i.test(desc) ||
+      /access denied/i.test(desc);
+    if (s2sMissing) {
+      // Standard Checkout keys cannot call S2S Intent — regenerating keys on the same MID won't fix this.
+      console.warn(
+        '[razorpay] UPI Intent S2S not available for key',
+        String(config.razorpay.keyId || '').slice(0, 12) + '…',
+        '— ask Razorpay to enable S2S JSON / UPI Intent, or use keys from an S2S-enabled MID'
+      );
+      const err = bad('UPI Intent is not enabled on this Razorpay account', 503);
+      err.code = 'RAZORPAY_S2S_REQUIRED';
+      throw err;
+    }
+    const err = bad(desc || `Razorpay UPI failed (${res.status})`, res.status >= 400 && res.status < 500 ? 400 : 502);
+    err.code = json?.error?.code || 'RAZORPAY_UPI_INTENT';
+    throw err;
+  }
+
+  const razorpayPaymentId = json.razorpay_payment_id || json.id || null;
+  const next = Array.isArray(json.next) ? json.next : [];
+  const intent = next.find((n) => n?.action === 'intent' && n?.url);
+  const intentUrl = intent?.url || null;
+  if (!intentUrl) {
+    throw bad('Could not start UPI payment. Try again.', 502);
+  }
+
+  if (razorpayPaymentId) {
+    try {
+      await prisma.payment.update({
+        where: { id: order.paymentId },
+        data: { razorpayPaymentId },
+      });
+    } catch (e) {
+      // Unique race on razorpayPaymentId — still return intent
+      if (e.code !== 'P2002') throw e;
+    }
+  }
+
+  return {
+    paymentId: order.paymentId,
+    orderId: order.orderId,
+    amount: order.amount,
+    preferApp: app,
+    intentUrl,
+    razorpayPaymentId,
+    mock: false,
+  };
+}
+
+/**
+ * Authenticated poll: ask Razorpay if the order is paid, settle wallet when captured.
+ */
+async function pollTopupStatus(userId, paymentId) {
+  const payment = await prisma.payment.findUnique({ where: { id: String(paymentId) } });
+  if (!payment || payment.userId !== userId || payment.purpose !== 'WALLET_TOPUP') {
+    throw bad('Payment not found', 404);
+  }
+  if (payment.status === 'SUCCESS') {
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    return { status: 'SUCCESS', amount: payment.amount, balance: wallet?.balance ?? null };
+  }
+  if (payment.status === 'FAILED') {
+    return { status: 'FAILED', amount: payment.amount, balance: null };
+  }
+
+  if (!razorpay) {
+    if (config.isProd || !config.allowPaymentSimulation) throw bad('Payments are not configured', 503);
+    const out = await settleSuccess(payment, `pay_dev_${payment.id.slice(0, 8)}`, null);
+    return { status: 'SUCCESS', amount: out.amount, balance: out.balance };
+  }
+
+  const out = await recheckTopup(payment.id);
+  if (out.status === 'SUCCESS') {
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    return {
+      status: 'SUCCESS',
+      amount: payment.amount,
+      balance: out.balance != null ? out.balance : wallet?.balance ?? null,
+    };
+  }
+  return { status: out.status === 'FAILED' ? 'FAILED' : 'PENDING', amount: payment.amount, balance: null };
+}
+
 module.exports = {
   createTopupOrder,
+  createUpiIntentTopup,
+  pollTopupStatus,
   confirmTopup,
   settleSuccess,
   handleWebhook,
@@ -261,6 +513,8 @@ module.exports = {
   verifyCheckoutSignature,
   getPaymentForCheckout,
   recheckTopup,
+  ensureRazorpayCustomer,
+  listSavedCards,
   isLive,
   /** Razorpay SDK instance or null when keys are not configured (reconciliation) */
   razorpayClient: () => razorpay,

@@ -63,6 +63,11 @@ async function authenticate(req, res, next) {
     req.accessToken = token;
     req.tokenExp = decoded.exp;
     req.can = (...keys) => Boolean(req.adminSession) && permissions.can(user, ...keys);
+    // Passenger preferred language wins over Accept-Language for this request
+    if (user.customer?.locale) {
+      const { normalizeLocale } = require('../lib/i18n');
+      req.locale = normalizeLocale(user.customer.locale);
+    }
     next();
   } catch (e) {
     // Apps refresh on TOKEN_EXPIRED; anything else means signing in again

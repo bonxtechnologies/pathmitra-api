@@ -34,6 +34,13 @@ function shareUrl(code) {
   return `${SHARE_BASE}/${encodeURIComponent(code)}`;
 }
 
+/** Stable ISO strings for clients (avoid empty / locale-flaky Date serialization). */
+function iso(d) {
+  if (!d) return null;
+  const x = d instanceof Date ? d : new Date(d);
+  return Number.isNaN(x.getTime()) ? null : x.toISOString();
+}
+
 function publicFriend(row) {
   const u = row.referee;
   return {
@@ -41,8 +48,8 @@ function publicFriend(row) {
     name: u?.name || 'Friend',
     phoneMasked: u?.phone ? `•••• ${String(u.phone).slice(-4)}` : null,
     status: row.status,
-    joinedAt: row.createdAt,
-    completedAt: row.completedAt,
+    joinedAt: iso(row.createdAt),
+    completedAt: iso(row.completedAt),
     rewardAmount: row.rewardAmount,
   };
 }
@@ -108,6 +115,8 @@ async function listFriends(userId, status = 'ALL') {
 
 async function earnings(userId) {
   const dash = await dashboard(userId);
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
+  const isPartner = user?.role === 'DRIVER';
   const wallet = await walletService.ensureWallet(userId);
   const txns = await prisma.walletTransaction.findMany({
     where: { walletId: wallet.id, type: 'REFERRAL_CREDIT', amount: { gt: 0 } },
@@ -130,36 +139,45 @@ async function earnings(userId) {
       name: ref?.referee?.name || 'Referral reward',
       label: 'Referral reward',
       amount: Math.abs(Number(t.amount)),
-      at: t.createdAt,
+      at: iso(t.createdAt),
     };
   });
 
   const payouts = txns.map((t) => ({
     id: `pay-${t.id}`,
     title: 'Payout to Wallet',
-    subtitle: 'Ride credit · non-withdrawable',
+    subtitle: isPartner ? 'Partner wallet · withdrawable' : 'Ride credit · non-withdrawable',
     amount: Math.abs(Number(t.amount)),
-    at: t.createdAt,
+    at: iso(t.createdAt),
   }));
 
   return {
     totalEarned: dash.stats.totalEarned,
     paid: dash.stats.paid,
     pending: dash.stats.pending,
+    kind: isPartner ? 'PARTNER' : 'PASSENGER',
     transactions,
     payouts,
   };
 }
 
 /**
- * Attach a new customer to a referrer by code. Creates PENDING referral.
+ * Attach a new user to a same-role referrer by code. Creates PENDING referral.
+ * Passenger codes invite passengers; partner codes invite partners.
  */
 async function claimOnSignup(refereeId, referralCode) {
   const code = String(referralCode || '').trim().toUpperCase();
   if (!code) return null;
+
+  const referee = await prisma.user.findUnique({
+    where: { id: refereeId },
+    select: { id: true, role: true },
+  });
+  if (!referee || !['CUSTOMER', 'DRIVER'].includes(referee.role)) return null;
+
   const referrer = await prisma.user.findFirst({
-    where: { referralCode: code, role: 'CUSTOMER', isActive: true },
-    select: { id: true },
+    where: { referralCode: code, role: referee.role, isActive: true },
+    select: { id: true, role: true },
   });
   if (!referrer) return null;
   if (referrer.id === refereeId) return null;
@@ -182,15 +200,15 @@ async function claimOnSignup(refereeId, referralCode) {
 }
 
 /**
- * Complete PENDING referral for this referee (first ride or first top-up).
- * Credits both wallets with ride-only REFERRAL_CREDIT.
+ * Complete PENDING referral for this referee (first ride / partner trip / top-up).
+ * Passenger: ride-only wallet credit. Partner: normal withdrawable wallet credit.
  */
 async function tryCompleteForReferee(refereeUserId, reason = 'activity') {
   const row = await prisma.referral.findUnique({
     where: { refereeId: refereeUserId },
     include: {
-      referrer: { include: { wallet: true } },
-      referee: { include: { wallet: true } },
+      referrer: { select: { id: true, role: true } },
+      referee: { select: { id: true, role: true } },
     },
   });
   if (!row || row.status !== 'PENDING') return null;
@@ -198,12 +216,14 @@ async function tryCompleteForReferee(refereeUserId, reason = 'activity') {
   const amount = Number(row.rewardAmount || REWARD);
   const referrerWallet = await walletService.ensureWallet(row.referrerId);
   const refereeWallet = await walletService.ensureWallet(row.refereeId);
+  const partnerInvite = row.referrer?.role === 'DRIVER' || row.referee?.role === 'DRIVER';
+  const rideOnly = !partnerInvite;
 
   return walletService.withLockedWallets([referrerWallet.id, refereeWallet.id], async (tx, locked) => {
     const still = await tx.referral.findUnique({ where: { id: row.id } });
     if (!still || still.status !== 'PENDING') return null;
 
-    const opts = { _locked: locked, rideOnly: true };
+    const opts = { _locked: locked, rideOnly };
     const referrerTxn = await walletService.creditInTx(
       tx,
       referrerWallet.id,
@@ -243,8 +263,18 @@ async function tryCompleteForReferee(refereeUserId, reason = 'activity') {
       await outbox.add(tx, 'notify.user', {
         userId: row.referrerId,
         title: 'Referral reward',
-        body: `You earned ₹${amount} ride credit. A friend completed their first activity.`,
-        data: { type: 'REFERRAL', referralId: row.id },
+        body: partnerInvite
+          ? `You earned ₹${amount}. A partner you invited completed their first trip.`
+          : `You earned ₹${amount} ride credit. A friend completed their first activity.`,
+        data: {
+          type: 'REFERRAL',
+          referralId: row.id,
+          i18nTitleKey: 'notify.referral.reward.title',
+          i18nBodyKey: partnerInvite
+            ? 'notify.referral.partnerReward.body'
+            : 'notify.referral.reward.body',
+          i18nVars: { amount },
+        },
       });
     } catch {
       /* optional */

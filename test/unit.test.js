@@ -30,11 +30,12 @@ test('local upload tokens are scoped to owner prefix and operation', async () =>
     purpose: 'KYC',
     ownerId: 'drv-1',
     docType: 'AADHAAR',
-    contentType: 'image/jpeg',
+    contentType: 'image/webp',
     size: 1000,
   });
   assert.equal(up.mode, 'local');
   assert.ok(up.fileUrl.startsWith('local://kyc/drv-1/AADHAAR/'));
+  assert.ok(up.fileUrl.endsWith('.webp') || up.key.endsWith('.webp'));
   assert.ok(storage.isOwnedReference(up.fileUrl, { purpose: 'KYC', ownerId: 'drv-1' }));
   assert.ok(!storage.isOwnedReference(up.fileUrl, { purpose: 'KYC', ownerId: 'drv-2' }));
   assert.ok(!storage.isOwnedReference('https://evil.example/x.jpg', { purpose: 'KYC', ownerId: 'drv-1' }));
@@ -45,14 +46,22 @@ test('local upload tokens are scoped to owner prefix and operation', async () =>
   assert.throws(() => storage.verifyLocalToken(token, 'get'));
 });
 
-test('upload rejects disallowed types and oversize files', async () => {
+test('upload rejects non-WebP images, disallowed types and oversize files', async () => {
   const storage = require('../src/services/storageService');
+  await assert.rejects(
+    storage.createUpload({ purpose: 'AVATAR', ownerId: 'u1', contentType: 'image/jpeg' }),
+    /WebP/
+  );
+  await assert.rejects(
+    storage.createUpload({ purpose: 'KYC', ownerId: 'd', contentType: 'image/png' }),
+    /WebP/
+  );
   await assert.rejects(
     storage.createUpload({ purpose: 'KYC', ownerId: 'd', contentType: 'text/html' }),
     /Unsupported file type/
   );
   await assert.rejects(
-    storage.createUpload({ purpose: 'KYC', ownerId: 'd', contentType: 'image/png', size: 50 * 1024 * 1024 }),
+    storage.createUpload({ purpose: 'KYC', ownerId: 'd', contentType: 'image/webp', size: 50 * 1024 * 1024 }),
     /too large/
   );
   assert.throws(() => storage.localPath('../../etc/passwd'));
@@ -68,6 +77,16 @@ test('Razorpay checkout + webhook signatures verify with HMAC-SHA256', () => {
   const wsig = crypto.createHmac('sha256', 'whsec_test').update(body).digest('hex');
   assert.ok(payments.verifyWebhookSignature(body, wsig));
   assert.ok(!payments.verifyWebhookSignature(body, 'bad'));
+});
+
+test('ride preferences skip partners who turned a ride type off', () => {
+  const { prefsAllowRide } = require('../src/services/dispatchService');
+  assert.equal(prefsAllowRide({ acceptLocalRides: false, acceptIntercityRides: true }, 'CITY_RIDE'), false);
+  assert.equal(prefsAllowRide({ acceptLocalRides: false, acceptIntercityRides: true }, 'PARCEL'), false);
+  assert.equal(prefsAllowRide({ acceptLocalRides: true, acceptIntercityRides: false }, 'MULTI_CITY'), false);
+  assert.equal(prefsAllowRide({ acceptLocalRides: true, acceptIntercityRides: true }, 'MULTI_CITY'), true);
+  assert.equal(prefsAllowRide({ acceptLocalRides: true, acceptIntercityRides: false }, 'CITY_RIDE'), true);
+  assert.equal(prefsAllowRide(null, 'CITY_RIDE'), true);
 });
 
 test('batch matcher picks global minimum pickup time', () => {
@@ -88,7 +107,7 @@ test('withdrawal account masking keeps last 4 digits', () => {
   assert.equal(maskAccount(null), '');
 });
 
-test('cash ride settlement re-runs on retry and reimburses coupon discounts to the partner', async () => {
+test('cash ride settlement defers coupon reimbursement until cash is collected', async () => {
   const prisma = require('../src/config/db');
   const walletService = require('../src/services/walletService');
   const rideService = require('../src/services/rideService');
@@ -116,7 +135,6 @@ test('cash ride settlement re-runs on retry and reimburses coupon discounts to t
     assert.deepEqual(calls, [
       ['credit', 'w-drv', 0, 'CASH_COLLECTED'],
       ['debit', 'w-drv', 20, 'COMMISSION'],
-      ['credit', 'w-drv', 50, 'PROMO_CREDIT'],
     ]);
   } finally {
     Object.assign(prisma.ride, { findUnique: saved.findUnique });

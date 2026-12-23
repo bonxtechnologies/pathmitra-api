@@ -10,6 +10,8 @@ const siteContentDefaults = require('../lib/siteContentDefaults');
 const fares = require('../lib/fares');
 const cache = require('../lib/cache');
 const { isHttpsUrl, isSafeLink } = require('../lib/settingsValidation');
+const { normalizePartnerRewards } = require('../lib/partnerRewardsDefaults');
+const { normalizeIncentives } = require('../lib/incentiveDefaults');
 
 const router = express.Router();
 
@@ -96,7 +98,11 @@ router.get('/app-config', async (req, res, next) => {
 
 async function buildAppConfig() {
   const [rows, categories, pointCities, driverCities] = await Promise.all([
-    prisma.systemSetting.findMany({ where: { key: { in: ['brand', 'announcement', 'routeTrips', 'kyc', 'content'] } } }),
+    prisma.systemSetting.findMany({
+      where: {
+        key: { in: ['brand', 'announcement', 'routeTrips', 'kyc', 'content', 'fees', 'rateCard', 'partnerRewards', 'incentives'] },
+      },
+    }),
     prisma.vehicleCategory.findMany({ where: { isActive: true }, orderBy: { sortOrder: 'asc' } }),
     prisma.pickupPoint.findMany({ where: { isActive: true }, distinct: ['city'], select: { city: true } }),
     prisma.driver.findMany({ where: { kycStatus: 'APPROVED', city: { not: null } }, distinct: ['city'], select: { city: true }, take: 100 }),
@@ -139,9 +145,31 @@ async function buildAppConfig() {
       outstationSlabs: fares.cleanSlabs(c.outstationSlabs),
       parcelMinFare: c.parcelMinFare,
       parcelPerKm: c.parcelPerKm,
+      parcelMaxKg: c.parcelMaxKg,
     }));
 
   const route = objectValue(byKey.routeTrips);
+  const feesSaved = objectValue(byKey.fees);
+  const feesDefaults = settingsDefaults.fees || {};
+  const fees = {
+    cancellationFee: Number(feesSaved.cancellationFee ?? feesDefaults.cancellationFee ?? 20),
+    multiCityCancellationFee: Number(
+      feesSaved.multiCityCancellationFee ?? feesDefaults.multiCityCancellationFee ?? 50
+    ),
+    passengerNoShowFee: Number(feesSaved.passengerNoShowFee ?? feesDefaults.passengerNoShowFee ?? 20),
+    cancelGraceMin: Number(feesSaved.cancelGraceMin ?? feesDefaults.cancelGraceMin ?? 3),
+  };
+  const rateCardSaved = objectValue(byKey.rateCard);
+  const rateCardDefaults = settingsDefaults.rateCard || {};
+  const rateCard = {
+    peakSurgeMax: Number(rateCardSaved.peakSurgeMax ?? rateCardDefaults.peakSurgeMax ?? 1.5),
+    peakWindows: String(rateCardSaved.peakWindows ?? rateCardDefaults.peakWindows ?? ''),
+    nightPct: Number(rateCardSaved.nightPct ?? rateCardDefaults.nightPct ?? 20),
+    nightWindow: String(rateCardSaved.nightWindow ?? rateCardDefaults.nightWindow ?? ''),
+    longPickupKm: Number(rateCardSaved.longPickupKm ?? rateCardDefaults.longPickupKm ?? 2),
+    longPickupPerKm: Number(rateCardSaved.longPickupPerKm ?? rateCardDefaults.longPickupPerKm ?? 5),
+    baseIncludedKm: Number(rateCardSaved.baseIncludedKm ?? rateCardDefaults.baseIncludedKm ?? 2),
+  };
   const kycSaved = objectValue(byKey.kyc);
   const kycMode = String(kycSaved.verificationMode || settingsDefaults.kyc.verificationMode || 'MANUAL').toUpperCase();
   const contentSaved = objectValue(byKey.content);
@@ -157,13 +185,17 @@ async function buildAppConfig() {
       ? contentSaved.faqs
       : siteContentDefaults.faqs,
   };
+  const partnerRewards = normalizePartnerRewards(objectValue(byKey.partnerRewards));
+  const incentives = normalizeIncentives(objectValue(byKey.incentives));
   const stamps = [...rows.map((r) => r.updatedAt?.getTime() || 0), ...categories.map((c) => c.updatedAt?.getTime() || 0)];
-  const version = `${Math.max(0, ...stamps)}-${categories.length}-${cities.length}-${kycMode}`;
+  const version = `${Math.max(0, ...stamps)}-${categories.length}-${cities.length}-${kycMode}-${partnerRewards.offers.length}-${incentives.enabled ? 1 : 0}`;
 
   return {
     ...brand,
     cities,
     announcement,
+    partnerRewards,
+    incentives,
     services,
     routeTrips: {
       refundRules: Array.isArray(route.refundRules) ? route.refundRules : settingsDefaults.routeTrips.refundRules,
@@ -173,11 +205,21 @@ async function buildAppConfig() {
       flexiblePinRadiusKm: Number(route.flexiblePinRadiusKm ?? settingsDefaults.routeTrips.flexiblePinRadiusKm),
       boardRadiusKm: Number(route.boardRadiusKm ?? settingsDefaults.routeTrips.boardRadiusKm),
     },
+    fees,
+    rateCard,
     kyc: {
       verificationMode: kycMode === 'DIGILOCKER' ? 'DIGILOCKER' : 'MANUAL',
     },
     content,
     minWithdrawal: config.payouts.minWithdrawal,
+    wallet: {
+      topupMin: config.wallet?.topupMin || 1,
+      topupMax: config.wallet?.topupMax || 50000,
+      quickAmounts:
+        Array.isArray(config.wallet?.quickAmounts) && config.wallet.quickAmounts.length
+          ? config.wallet.quickAmounts
+          : [100, 200, 500, 1000],
+    },
     version,
   };
 }
@@ -248,14 +290,116 @@ router.get('/complaints/mine', authenticate, async (req, res, next) => {
   }
 });
 
+const NOTIF_RIDE_TYPES = new Set([
+  'RIDE',
+  'RIDE_REQUEST',
+  'ROUTE_BOOKING',
+  'ROUTE_TRIP',
+  'CORRIDOR_REQUEST',
+  'CORRIDOR_DEMAND',
+  'SOS',
+  'PARCEL',
+  'RELIABILITY',
+  'KYC',
+  'REMINDER',
+  'COMPLAINT',
+]);
+const NOTIF_PAYMENT_TYPES = new Set([
+  'WALLET',
+  'WITHDRAWAL',
+  'RIDE_DEBIT',
+  'RIDE_CREDIT',
+  'REFUND',
+  'COMMISSION',
+  'EARNING',
+  'ADMIN_ADJUSTMENT',
+  'PAYOUT',
+  'REFERRAL',
+  'INCENTIVE',
+]);
+const NOTIF_OFFER_TYPES = new Set(['OFFER', 'BROADCAST', 'PROMO', 'PROMOTION']);
+
+const NOTIFICATION_KEEP_MS = 30 * 86400000;
+
+function notificationInboxWhere(userId) {
+  return {
+    userId,
+    createdAt: { gte: new Date(Date.now() - NOTIFICATION_KEEP_MS) },
+    // Chat and incoming calls are push-only — hide any legacy inbox rows
+    NOT: {
+      OR: [
+        { data: { path: ['type'], equals: 'RIDE_CHAT' } },
+        { data: { path: ['type'], equals: 'IN_APP_CALL' } },
+      ],
+    },
+  };
+}
+
+function notificationCategory(row) {
+  const data = row?.data && typeof row.data === 'object' ? row.data : {};
+  const type = String(data.type || '').toUpperCase();
+  if (NOTIF_PAYMENT_TYPES.has(type)) return 'PAYMENTS';
+  if (NOTIF_OFFER_TYPES.has(type)) return 'OFFERS';
+  if (NOTIF_RIDE_TYPES.has(type)) return 'RIDES';
+  const i18nKey = `${data.i18nTitleKey || ''} ${data.i18nBodyKey || ''}`;
+  if (
+    /notify\.(payment|wallet|referral|incentive|partner\.(earning|payout))/i.test(i18nKey)
+  ) {
+    return 'PAYMENTS';
+  }
+  if (/notify\.(route|ride|corridor|parcel|sos)/i.test(i18nKey)) return 'RIDES';
+  const text = `${row.title || ''} ${row.body || ''}`;
+  if (/offer|invite|coupon|promo|broadcast/i.test(text)) return 'OFFERS';
+  // Money copy before ride/trip — e.g. "Trip earning" must count as PAYMENTS
+  if (
+    /wallet|top.?up|refund|payment|paid|received|payout|withdraw|earning|commission|incentive|referral|₹\s*\d/i.test(
+      text
+    )
+  ) {
+    return 'PAYMENTS';
+  }
+  if (/ride|trip|partner|nearby|arriv|booking|corridor|parcel|sos/i.test(text)) return 'RIDES';
+  return 'OTHER';
+}
+
+router.get('/notifications/summary', authenticate, async (req, res, next) => {
+  try {
+    const rows = await prisma.notification.findMany({
+      where: notificationInboxWhere(req.user.id),
+      select: { isRead: true, data: true, title: true, body: true },
+    });
+    const summary = { ALL: rows.length, RIDES: 0, PAYMENTS: 0, OFFERS: 0, UNREAD: 0 };
+    for (const row of rows) {
+      if (!row.isRead) summary.UNREAD += 1;
+      const cat = notificationCategory(row);
+      if (cat === 'RIDES' || cat === 'PAYMENTS' || cat === 'OFFERS') summary[cat] += 1;
+    }
+    return success(res, summary);
+  } catch (e) {
+    next(e);
+  }
+});
+
 router.get('/notifications', authenticate, async (req, res, next) => {
   try {
+    const where = notificationInboxWhere(req.user.id);
+    // Next page: ?before=<createdAt of the last row shown>
+    const before = req.query.before ? new Date(String(req.query.before)) : null;
+    if (before && !Number.isNaN(before.getTime())) {
+      where.createdAt = { ...where.createdAt, lt: before };
+    }
     const items = await prisma.notification.findMany({
-      where: { userId: req.user.id },
+      where,
       orderBy: { createdAt: 'desc' },
-      take: 50,
+      take: Math.min(Number(req.query.limit) || 50, 100),
     });
-    return success(res, items);
+    const { enrichNotificationVehicles } = require('../lib/enrichNotificationVehicles');
+    const withVehicles = await enrichNotificationVehicles(items);
+    // Keys-only present (O(1)/row). Push language stays send-time Customer.locale.
+    const { localeFromReq, getUserLocale } = require('../lib/i18n');
+    const { presentNotifications } = require('../lib/presentNotification');
+    const locale = req.locale || (await getUserLocale(req.user.id)) || localeFromReq(req);
+    return success(res, presentNotifications(withVehicles, locale));
   } catch (e) {
     next(e);
   }

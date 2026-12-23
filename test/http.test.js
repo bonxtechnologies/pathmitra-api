@@ -314,7 +314,7 @@ test('deleting an account anonymises the user and revokes the token', async () =
   const res = await request(app).delete('/api/auth/me').set(headers);
   assert.equal(res.status, 200);
   const userUpdate = deletions.find(([kind]) => kind === 'user')[1];
-  assert.equal(userUpdate.data.phone, 'deleted-u-gone');
+  assert.equal(userUpdate.data.phone, null);
   assert.equal(userUpdate.data.isActive, false);
   assert.ok(audits.some((a) => a.data.action === 'ACCOUNT_DELETED'));
   const after = await request(app).get('/api/auth/me').set(headers);

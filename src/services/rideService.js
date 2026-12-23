@@ -1,9 +1,144 @@
+const crypto = require('crypto');
 const prisma = require('../config/db');
 const fares = require('../lib/fares');
 const routeService = require('./routeService');
 const { PASSENGER_PUBLIC, RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
 
 const ACTIVE_STATUSES = ['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS'];
+
+/** Short public ride code for receipts / support — never a UUID (e.g. PM-7K2M9Q). */
+function generateRideNumber() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(6);
+  let code = '';
+  for (let i = 0; i < 6; i += 1) code += alphabet[bytes[i] % alphabet.length];
+  return `PM-${code}`;
+}
+
+/** 4-digit start OTP (1000–9999) — shown to passenger, entered by partner */
+function generateStartPin() {
+  return String(1000 + Math.floor(Math.random() * 9000));
+}
+
+/** Same fallback as passenger PartnerOnWaySheet when startPin was never stored */
+function startPinOf(ride) {
+  const raw = ride?.startPin;
+  if (raw != null && String(raw).trim()) {
+    return String(raw).replace(/\D/g, '').padStart(4, '0').slice(-4);
+  }
+  let h = 0;
+  const seed = String(ride?.id || ride?.rideNumber || 'PM');
+  for (let i = 0; i < seed.length; i += 1) h = (h * 31 + seed.charCodeAt(i)) % 10000;
+  return String(1000 + (h % 9000));
+}
+
+function assertStartPin(ride, submitted) {
+  const got = String(submitted || '').replace(/\D/g, '');
+  const want = startPinOf(ride);
+  if (got.length !== 4 || got !== want) {
+    const { appError } = require('../lib/i18n');
+    throw appError(
+      'PICKUP_OTP_INVALID',
+      400,
+      null,
+      'Enter the 4-digit OTP shown on the passenger app to start the trip'
+    );
+  }
+}
+
+const PICKUP_VERIFY_TTL_SEC = 3 * 3600;
+function pickupVerifiedKey(rideId) {
+  return `ride:pickupVerified:${rideId}`;
+}
+
+async function isPickupVerified(rideId) {
+  const redis = require('../config/redis');
+  const v = await redis.get(pickupVerifiedKey(rideId));
+  return Boolean(v);
+}
+
+/** Parcel pickup: OTP verify first (does not start the trip). */
+async function verifyPickupPin(ride, submitted) {
+  if (!['ARRIVED', 'DRIVER_ARRIVING'].includes(ride.status)) {
+    const { appError } = require('../lib/i18n');
+    throw appError('VERIFY_AFTER_ARRIVE', 409, null, 'Verify OTP after you arrive at pickup');
+  }
+  assertStartPin(ride, submitted);
+  if (!ride.startPin) {
+    await prisma.ride.update({
+      where: { id: ride.id },
+      data: { startPin: startPinOf(ride) },
+    });
+  }
+  const redis = require('../config/redis');
+  await redis.set(pickupVerifiedKey(ride.id), '1', PICKUP_VERIFY_TTL_SEC);
+  return { verified: true, pickupVerified: true };
+}
+
+async function assertPickupVerified(rideId) {
+  if (!(await isPickupVerified(rideId))) {
+    const { appError } = require('../lib/i18n');
+    throw appError('VERIFY_PICKUP_FIRST', 409, null, 'Verify the sender OTP at pickup first');
+  }
+}
+
+/**
+ * Parcel must be paid by the sender at pickup before start.
+ * Order: OTP verify → collect (cash/QR) or wallet charge → start.
+ */
+async function assertParcelPaidToStart(ride) {
+  if (String(ride?.type || '').toUpperCase() !== 'PARCEL') return ride;
+  if (String(ride.paymentStatus || '').toUpperCase() === 'PAID') return ride;
+
+  if (isPostpaid(ride.paymentMethod)) {
+    const { appError } = require('../lib/i18n');
+    throw appError(
+      'COLLECT_PARCEL_PAYMENT',
+      409,
+      null,
+      'Collect parcel payment at pickup (cash or UPI QR) before starting'
+    );
+  }
+
+  // WALLET — charge sender now
+  const walletService = require('./walletService');
+  const full = await prisma.ride.findUnique({
+    where: { id: ride.id },
+    include: {
+      customer: { include: { user: { include: { wallet: true } } } },
+    },
+  });
+  if (!full) throw bad('Ride not found', 404);
+  if (String(full.paymentStatus || '').toUpperCase() === 'PAID') return full;
+
+  const payable = Number(
+    Math.max(0, (full.estimatedFare || 0) - Number(full.discountAmt || 0)).toFixed(2)
+  );
+  const passengerWalletId =
+    full.customer?.user?.wallet?.id ||
+    (full.customer?.userId ? (await walletService.ensureWallet(full.customer.userId)).id : null);
+
+  if (payable > 0 && passengerWalletId) {
+    await walletService.withLockedWallets([passengerWalletId], async (tx, locked) => {
+      await walletService.debitInTx(
+        tx,
+        passengerWalletId,
+        payable,
+        'RIDE_DEBIT',
+        full.id,
+        `Parcel ${full.rideNumber} · paid at pickup`,
+        null,
+        { _locked: locked, allowNegative: false }
+      );
+    });
+  }
+
+  return prisma.ride.update({
+    where: { id: full.id },
+    data: { paymentStatus: 'PAID', paidVia: 'WALLET' },
+    include: rideInclude,
+  });
+}
 
 function haversineKm(lat1, lng1, lat2, lng2) {
   const R = 6371;
@@ -40,6 +175,11 @@ function unavailableOutstation(category, type) {
   );
 }
 
+/** Personal Ride: any destination (same/other city, any distance). Normal fare; partner may accept/decline. */
+function isPersonalPayload(p) {
+  return p?.isPersonal === true || String(p?.rideMode || '').toUpperCase() === 'PERSONAL';
+}
+
 async function estimateFare(payload) {
   const { categoryId, pickupLat, pickupLng, dropLat, dropLng } = payload;
   const category = await prisma.vehicleCategory.findUnique({ where: { id: categoryId } });
@@ -49,6 +189,7 @@ async function estimateFare(payload) {
     throw err;
   }
 
+  const personal = isPersonalPayload(payload);
   const straightKm = haversineKm(pickupLat, pickupLng, dropLat, dropLng);
   let distanceKm = straightKm;
   let durationMin = null;
@@ -86,12 +227,17 @@ async function estimateFare(payload) {
     durationMin = Math.max(5, Math.round((distanceKm / speedKmh) * 60));
   }
 
-  const fare = fares.fareFor(category, type, distanceKm, { outstation });
+  // Personal: open destination — use slabs when they cover, else distance × per-km (never block)
+  const fare = fares.fareFor(category, type, distanceKm, {
+    outstation,
+    openDestination: personal,
+  });
   if (fare == null) throw unavailableOutstation(category, type);
 
   return {
     categoryId,
     categoryName: category.name,
+    category,
     type,
     distanceKm: Number(Number(distanceKm).toFixed(2)),
     straightKm: Number(straightKm.toFixed(2)),
@@ -103,11 +249,12 @@ async function estimateFare(payload) {
     roadDistanceKm,
     routeSource,
     polyline,
+    isPersonal: personal,
   };
 }
 
 const PAYMENT_METHODS = ['WALLET', 'CASH', 'UPI'];
-/** Paid to the partner at drop (cash or UPI QR); commission becomes partner dues */
+/** Cash / UPI QR collected by partner (city: at drop · parcel: at pickup). Wallet is prepaid. */
 const isPostpaid = (method) => {
   const m = String(method || '').toUpperCase();
   return m === 'CASH' || m === 'UPI';
@@ -117,6 +264,8 @@ function bad(message, status = 400) {
   return Object.assign(new Error(message), { status });
 }
 
+const PHONE_RE = /^[6-9]\d{9}$/;
+
 function validateRidePayload(p) {
   if (!['CITY_RIDE', 'MULTI_CITY', 'PARCEL'].includes(p.type)) throw bad('Invalid ride type');
   for (const k of ['pickupLat', 'pickupLng', 'dropLat', 'dropLng']) {
@@ -124,8 +273,17 @@ function validateRidePayload(p) {
   }
   if (!p.pickupAddress || !p.dropAddress) throw bad('Pickup and drop addresses are required');
   if (!p.categoryId) throw bad('categoryId is required');
-  if (p.type === 'PARCEL' && !String(p.parcelDesc || '').trim()) {
-    throw bad('Describe the parcel contents');
+  if (p.type === 'PARCEL') {
+    if (!String(p.parcelDesc || '').trim()) throw bad('Describe the parcel contents');
+    if (p.dropLandmark != null) p.dropLandmark = String(p.dropLandmark).trim().slice(0, 80) || null;
+    if (String(p.receiverName || '').trim()) {
+      p.receiverName = String(p.receiverName).trim().slice(0, 60);
+    }
+    if (p.receiverPhone != null && String(p.receiverPhone).trim()) {
+      const phone = String(p.receiverPhone || '').replace(/\D/g, '').slice(-10);
+      if (!PHONE_RE.test(phone)) throw bad('Enter a valid 10-digit receiver phone');
+      p.receiverPhone = phone;
+    }
   }
 }
 
@@ -139,10 +297,15 @@ async function resolveCoupon(code, fare, customerId = null) {
   }
   if (coupon.usageLimit != null && coupon.usedCount >= coupon.usageLimit) throw bad('Coupon usage limit reached');
   if (customerId) {
-    const used = await prisma.ride.count({
-      where: { customerId, couponCode: coupon.code, status: { not: 'CANCELLED' } },
-    });
-    if (used > 0) throw bad('You have already used this coupon');
+    const [usedRides, usedBookings] = await Promise.all([
+      prisma.ride.count({
+        where: { customerId, couponCode: coupon.code, status: { not: 'CANCELLED' } },
+      }),
+      prisma.routeBooking.count({
+        where: { customerId, couponCode: coupon.code, status: { not: 'CANCELLED' } },
+      }),
+    ]);
+    if (usedRides + usedBookings > 0) throw bad('You have already used this coupon');
   }
   if (fare < coupon.minFare) throw bad(`Coupon needs a minimum fare of ₹${coupon.minFare}`);
   let discount = coupon.discountType === 'PERCENT' ? (fare * coupon.discountValue) / 100 : coupon.discountValue;
@@ -161,23 +324,54 @@ async function createRide(customerId, payload) {
   if (active > 0) throw bad('You already have an active ride', 409);
 
   const estimate = await estimateFare(payload);
-  // Server owns the type (outstation detection). Cities required once it is MULTI_CITY.
-  if (estimate.type === 'MULTI_CITY' && (!String(payload.fromCity || '').trim() || !String(payload.toCity || '').trim())) {
-    throw bad('From city and to city are required for a multi-city ride');
+  const personal = isPersonalPayload(payload);
+  // Server owns the type (outstation detection). Cities required once it is MULTI_CITY —
+  // Personal Ride may omit cities (any destination); fill placeholders so dispatch still works.
+  if (estimate.type === 'MULTI_CITY') {
+    if (!String(payload.fromCity || '').trim()) {
+      if (personal) payload.fromCity = 'Pickup';
+      else throw bad('From city and to city are required for a multi-city ride');
+    }
+    if (!String(payload.toCity || '').trim()) {
+      if (personal) payload.toCity = 'Drop';
+      else throw bad('From city and to city are required for a multi-city ride');
+    }
   }
   payload = { ...payload, type: estimate.type };
 
+  if (payload.type === 'PARCEL') {
+    const weight = Number(payload.parcelWeightKg);
+    const maxKg = Number(estimate.category?.parcelMaxKg);
+    if (Number.isFinite(weight) && weight > 0 && Number.isFinite(maxKg) && maxKg > 0 && weight > maxKg) {
+      throw bad(`This vehicle accepts up to ${maxKg} kg`);
+    }
+  }
+
+  const tipAmt = normalizeTipAmt(payload.tipAmt);
   const { discountAmt, coupon } = await resolveCoupon(payload.couponCode, estimate.estimatedFare, customerId);
-  const payable = Number((estimate.estimatedFare - discountAmt).toFixed(2));
+  const estimatedFare = Number((estimate.estimatedFare + tipAmt).toFixed(2));
+  const payable = Number((estimatedFare - discountAmt).toFixed(2));
 
   const customer = await prisma.customer.findUnique({
     where: { id: customerId },
     include: { user: { include: { wallet: true } } },
   });
-  const balance = customer?.user?.wallet?.balance ?? 0;
-  if (balance < 0) throw bad(`Please clear pending dues of ₹${Math.abs(balance)} to book`, 402);
+  if (!customer?.userId) throw bad('Customer not found', 404);
+  const duesService = require('./duesService');
+  const dues = await duesService.assertPassengerClear(customer.userId);
+  const balance = dues.balance;
   if (paymentMethod === 'WALLET' && balance < payable) {
     throw bad(`Wallet balance ₹${balance} is low for this ride (₹${payable}). Top up or pay by cash.`, 402);
+  }
+
+  if (payload.type === 'PARCEL') {
+    if (!payload.receiverName) {
+      payload.receiverName = String(customer?.user?.name || '').trim().slice(0, 60) || null;
+    }
+    if (!payload.receiverPhone) {
+      const phone = String(customer?.user?.phone || '').replace(/\D/g, '').slice(-10);
+      payload.receiverPhone = PHONE_RE.test(phone) ? phone : null;
+    }
   }
 
   if (coupon) {
@@ -192,10 +386,7 @@ async function createRide(customerId, payload) {
     require('./cacheService').invalidateActiveCoupons().catch(() => {});
   }
 
-  const rideNumber = `PM${Date.now().toString(36).toUpperCase()}${Math.random()
-    .toString(36)
-    .slice(2, 5)
-    .toUpperCase()}`;
+  const rideNumber = generateRideNumber();
 
   const ride = await prisma.ride.create({
     data: {
@@ -214,8 +405,12 @@ async function createRide(customerId, payload) {
       fromCity: payload.fromCity,
       toCity: payload.toCity,
       parcelDesc: payload.parcelDesc,
-      parcelWeightKg: payload.parcelWeightKg,
-      estimatedFare: estimate.estimatedFare,
+      parcelWeightKg: payload.parcelWeightKg != null ? Number(payload.parcelWeightKg) : null,
+      receiverName: payload.type === 'PARCEL' ? payload.receiverName : null,
+      receiverPhone: payload.type === 'PARCEL' ? payload.receiverPhone : null,
+      dropLandmark: payload.type === 'PARCEL' ? payload.dropLandmark || null : null,
+      estimatedFare,
+      tipAmt,
       distanceKm: estimate.distanceKm,
       durationMin: estimate.durationMin,
       routePolyline: estimate.polyline || null,
@@ -223,6 +418,7 @@ async function createRide(customerId, payload) {
       paymentMethod,
       couponCode: coupon?.code || null,
       discountAmt,
+      startPin: generateStartPin(),
     },
     include: {
       category: true,
@@ -231,6 +427,60 @@ async function createRide(customerId, payload) {
   });
 
   return ride;
+}
+
+const TIP_MAX = 2000;
+
+function normalizeTipAmt(raw) {
+  const n = Math.round(Number(raw) || 0);
+  if (!Number.isFinite(n) || n < 0) throw bad('Boost amount must be zero or more');
+  if (n > TIP_MAX) throw bad(`Boost cannot exceed ₹${TIP_MAX}`);
+  return n;
+}
+
+/**
+ * Passenger “add more for higher acceptance” while SEARCHING.
+ * tipAmt replaces any previous tip; estimatedFare = base fare + tip.
+ * Clears declines so partners see the new fare.
+ */
+async function applySearchBoost(customerId, rideId, tipAmtRaw) {
+  const tipAmt = normalizeTipAmt(tipAmtRaw);
+  const ride = await prisma.ride.findUnique({
+    where: { id: rideId },
+    include: {
+      category: true,
+      customer: {
+        include: { user: { include: { wallet: true } } },
+      },
+    },
+  });
+  if (!ride) throw bad('Ride not found', 404);
+  if (ride.customerId !== customerId) throw bad('Forbidden', 403);
+  if (ride.status !== 'SEARCHING') throw bad('Can only boost while searching for a partner', 409);
+
+  const oldTip = Math.max(0, Number(ride.tipAmt) || 0);
+  const baseFare = Math.max(0, Number(ride.estimatedFare || 0) - oldTip);
+  const estimatedFare = Number((baseFare + tipAmt).toFixed(2));
+  const payable = Number((estimatedFare - (ride.discountAmt || 0)).toFixed(2));
+
+  if (ride.paymentMethod === 'WALLET') {
+    const balance = ride.customer?.user?.wallet?.balance ?? 0;
+    if (balance < payable) {
+      throw bad(`Wallet balance ₹${balance} is low for this fare (₹${payable}). Top up or pay by cash.`, 402);
+    }
+  }
+
+  const updated = await prisma.ride.update({
+    where: { id: rideId },
+    data: { tipAmt, estimatedFare },
+    include: {
+      category: true,
+      customer: PASSENGER_PUBLIC,
+    },
+  });
+
+  await require('./dispatchService').resetSearchOffers(rideId);
+  return updated;
 }
 
 /** Bounding-box prefilter then haversine — uses Driver indexes */
@@ -333,6 +583,11 @@ async function assignDriverLocked(rideId, driverId) {
   if (current.categoryId && vehicle.categoryId !== current.categoryId) {
     throw bad('This job needs a different vehicle type', 409);
   }
+  const { prefsAllowRide } = require('./dispatchService');
+  if (!prefsAllowRide(driver, current.type)) {
+    const { appError } = require('../lib/i18n');
+    throw appError('RIDE_PREF_OFF', 409);
+  }
 
   // Other active trips only — ignore this rideId (idempotent / race with dispatch)
   const busy = await prisma.ride.count({
@@ -376,6 +631,9 @@ async function updateRideStatus(rideId, status, extra = {}, { fromStatuses } = {
   const data = { status, ...extra };
   // extra.arrivedAt = null records "arrived" without starting the waiting clock (partner location unknown)
   if (status === 'ARRIVED' && extra.arrivedAt === undefined) data.arrivedAt = new Date();
+  if (status === 'DRIVER_ARRIVING' && extra.enRouteAt === undefined) {
+    data.enRouteAt = new Date();
+  }
   if (status === 'IN_PROGRESS') data.startedAt = new Date();
   if (status === 'COMPLETED') data.completedAt = new Date();
   if (status === 'CANCELLED') data.cancelledAt = new Date();
@@ -399,6 +657,14 @@ async function updateRideStatus(rideId, status, extra = {}, { fromStatuses } = {
       include: { ...rideInclude, rating: true },
     });
     if (status === 'CANCELLED') await releaseCoupon(updated);
+    if (status === 'COMPLETED' || status === 'CANCELLED') {
+      require('./parcelTrackLinkService')
+        .onCityRideEnded(rideId, { status, completedAt: updated?.completedAt })
+        .catch(() => {});
+      require('./rideChatService')
+        .clearForRide(rideId)
+        .catch(() => {});
+    }
     return updated;
   }
 
@@ -408,6 +674,14 @@ async function updateRideStatus(rideId, status, extra = {}, { fromStatuses } = {
     include: { ...rideInclude, rating: true },
   });
   if (status === 'CANCELLED') await releaseCoupon(updated);
+  if (status === 'COMPLETED' || status === 'CANCELLED') {
+    require('./parcelTrackLinkService')
+      .onCityRideEnded(rideId, { status, completedAt: updated?.completedAt })
+      .catch(() => {});
+    require('./rideChatService')
+      .clearForRide(rideId)
+      .catch(() => {});
+  }
   return updated;
 }
 
@@ -458,6 +732,8 @@ async function completeRide(rideId) {
     commissionAmt = Number(((tripFare * commissionPct) / 100).toFixed(2));
     driverEarning = Number((finalFare - commissionAmt).toFixed(2));
     const postpaid = isPostpaid(ride.paymentMethod);
+    const alreadyPaid = String(ride.paymentStatus || '').toUpperCase() === 'PAID';
+    // Parcel often paid at pickup — keep PAID; city postpaid stays PENDING until collect at drop
     updated = await updateRideStatus(
       rideId,
       'COMPLETED',
@@ -468,8 +744,12 @@ async function completeRide(rideId) {
         commissionPct,
         commissionAmt,
         driverEarning,
-        paymentStatus: postpaid ? 'PENDING' : 'PAID',
-        paidVia: postpaid ? null : 'WALLET',
+        paymentStatus: alreadyPaid ? 'PAID' : postpaid ? 'PENDING' : 'PAID',
+        paidVia: alreadyPaid
+          ? ride.paidVia || (postpaid ? null : 'WALLET')
+          : postpaid
+            ? null
+            : 'WALLET',
       },
       // Only a started trip can be completed — no charging for rides that never began
       { fromStatuses: ['IN_PROGRESS'] }
@@ -478,14 +758,31 @@ async function completeRide(rideId) {
 
   await settleRide(ride, { finalFare, commissionPct, commissionAmt, driverEarning });
 
-  // Referral: first completed ride for the passenger completes PENDING invite
+  // Referral: first completed trip completes PENDING invite (passenger and/or partner)
   try {
+    const referralService = require('./referralService');
     const customerUserId = ride.customer?.userId || updated?.customer?.userId;
     if (customerUserId) {
-      await require('./referralService').tryCompleteForReferee(customerUserId, 'first ride');
+      await referralService.tryCompleteForReferee(customerUserId, 'first ride');
+    }
+    const driverUserId = ride.driver?.userId || updated?.driver?.userId;
+    if (driverUserId) {
+      await referralService.tryCompleteForReferee(driverUserId, 'first partner trip');
     }
   } catch (e) {
     console.warn('[referral] complete after ride failed:', e.message);
+  }
+
+  // Partner incentives: credit daily / weekly / bonus tiers when ride milestones are hit
+  try {
+    const incentiveService = require('./incentiveService');
+    await incentiveService.onRideCompleted({
+      driverId: ride.driverId || updated?.driverId,
+      completedAt: updated?.completedAt || ride.completedAt || new Date(),
+      driver: ride.driver || updated?.driver,
+    });
+  } catch (e) {
+    console.warn('[incentive] complete after ride failed:', e.message);
   }
 
   return updated;
@@ -532,20 +829,7 @@ async function settleRide(ride, { finalFare, commissionPct, commissionAmt, drive
             { ...opts, allowNegative: true, driverId: ride.driverId }
           );
         }
-        // Coupons are platform-funded: the partner collected less cash, so top up the difference
-        if (discountAmt > 0) {
-          await walletService.creditInTx(
-            tx,
-            driverWalletId,
-            discountAmt,
-            'PROMO_CREDIT',
-            ride.id,
-            `Coupon ${ride.couponCode || ''} discount reimbursed for ${ride.rideNumber}`.replace('  ', ' '),
-            ride.driverId,
-            null,
-            opts
-          );
-        }
+        // PROMO_CREDIT is paid only when cash/UPI is actually collected (ridePaymentService)
       }
       return;
     }
@@ -592,40 +876,17 @@ async function settleRide(ride, { finalFare, commissionPct, commissionAmt, drive
 const SEARCH_TIMEOUT_REASON = 'No partner available. Please try again.';
 
 /**
- * Auto-cancel SEARCHING rides with no partner after searchTimeoutMin.
- * Notifies the passenger; emits ride:updated when io is passed.
+ * Auto-cancel SEARCHING rides with no partner (type-specific timeouts via reliability service).
  */
 async function expireUnmatchedSearches(io) {
-  const settingsService = require('./settingsService');
-  const notificationService = require('./notificationService');
-  const locationStore = require('./locationStore');
-  const ridesCfg = await settingsService.get('rides');
-  const timeoutMin = Math.max(5, Number(ridesCfg.searchTimeoutMin) || 15);
-  const cutoff = new Date(Date.now() - timeoutMin * 60000);
-  const stale = await prisma.ride.findMany({
-    where: { status: 'SEARCHING', driverId: null, createdAt: { lt: cutoff } },
-    select: { id: true },
-    take: 100,
-    orderBy: { createdAt: 'asc' },
-  });
-  let cancelled = 0;
-  for (const row of stale) {
-    const updated = await updateRideStatus(
-      row.id,
-      'CANCELLED',
-      { cancelledBy: 'SYSTEM', cancelReason: SEARCH_TIMEOUT_REASON },
-      { fromStatuses: ['SEARCHING', 'REQUESTED'] }
-    ).catch(() => null);
-    if (!updated || updated.status !== 'CANCELLED') continue;
-    cancelled += 1;
-    await locationStore.clearRideLocation(row.id).catch(() => {});
-    if (io) {
-      io.to(`ride:${updated.id}`).emit('ride:updated', updated);
-      if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', updated);
-    }
-    notificationService.notifyRideStatus(updated, null);
-  }
-  return { scanned: stale.length, cancelled, timeoutMin };
+  return require('./rideReliabilityService').expireUnmatchedSearches(io);
+}
+
+/**
+ * Passenger cancel policy preview — searching is free; after assign / underway a fee may apply.
+ */
+async function cancelPreview(rideId, opts = {}) {
+  return require('./rideReliabilityService').cancelPreview(rideId, opts);
 }
 
 module.exports = {
@@ -633,12 +894,21 @@ module.exports = {
   estimateFare,
   resolveCoupon,
   createRide,
+  applySearchBoost,
   findNearbyDrivers,
   assignDriver,
   updateRideStatus,
   completeRide,
   expireUnmatchedSearches,
+  cancelPreview,
   isPostpaid,
   dispatchZoneOf,
+  generateStartPin,
+  startPinOf,
+  assertStartPin,
+  assertParcelPaidToStart,
+  verifyPickupPin,
+  isPickupVerified,
+  assertPickupVerified,
   ACTIVE_STATUSES,
 };

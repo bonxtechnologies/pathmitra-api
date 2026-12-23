@@ -30,6 +30,9 @@ function removeFromCells(driverId, prev) {
   }
 }
 
+/**
+ * @returns {{ record: object, prev: object|null, cellChanged: boolean, categoryChanged: boolean, isNew: boolean }}
+ */
 async function upsertPartnerLocation({
   driverId,
   userId,
@@ -42,12 +45,13 @@ async function upsertPartnerLocation({
   city = null,
 }) {
   const cell = toCell(lat, lng);
+  const nextCategoryId = categoryId || null;
   const record = {
     driverId,
     userId,
     lat: Number(lat),
     lng: Number(lng),
-    categoryId: categoryId || null,
+    categoryId: nextCategoryId,
     categoryName: categoryName || null,
     heading,
     speed,
@@ -57,7 +61,10 @@ async function upsertPartnerLocation({
     at: Date.now(),
   };
 
-  const prev = memory.partners.get(driverId);
+  const prev = memory.partners.get(driverId) || null;
+  const isNew = !prev;
+  const cellChanged = Boolean(prev && prev.cell !== cell);
+  const categoryChanged = Boolean(prev && (prev.categoryId || null) !== nextCategoryId);
   removeFromCells(driverId, prev);
 
   if (!memory.cells.has(cell)) memory.cells.set(cell, new Set());
@@ -65,7 +72,7 @@ async function upsertPartnerLocation({
   memory.partners.set(driverId, record);
 
   if (redis.isReady()) {
-    const cat = categoryId || 'ALL';
+    const cat = nextCategoryId || 'ALL';
     if (prev?.categoryId && prev.categoryId !== cat) {
       await redis.geoDel(`geo:partners:${prev.categoryId}`, driverId);
     }
@@ -78,11 +85,12 @@ async function upsertPartnerLocation({
     await redis.sAdd(`h3:${cell}`, driverId, 120);
   }
 
-  return record;
+  return { record, prev, cellChanged, categoryChanged, isNew };
 }
 
+/** @returns {object|null} previous hot-store record (for presence down) */
 async function removePartner(driverId) {
-  const prev = memory.partners.get(driverId);
+  const prev = memory.partners.get(driverId) || null;
   removeFromCells(driverId, prev);
   memory.partners.delete(driverId);
   if (redis.isReady() && prev) {
@@ -91,6 +99,7 @@ async function removePartner(driverId) {
     await redis.geoDel('geo:partners:ALL', driverId);
     if (prev.cell) await redis.sRem(`h3:${prev.cell}`, driverId);
   }
+  return prev;
 }
 
 async function loadPartner(driverId) {
@@ -145,6 +154,8 @@ async function findNearbyPartners({
       seen.add(driverId);
       // Strict category filter — never treat a Bike pin as Auto (or null category as a match)
       if (categoryId && p.categoryId !== categoryId) continue;
+      // Drop ghost pins (no GPS refresh in 90s) from match / map nearby
+      if (p.at && Date.now() - Number(p.at) > 90_000) continue;
       const straightKm = haversineKm(lat, lng, p.lat, p.lng);
       const etaMin = etaMinutesFromKm(straightKm, rideType);
       if (etaMin > maxEtaMin) continue;
@@ -170,6 +181,7 @@ async function findNearbyPartners({
       if (!p) continue;
       seen.add(driverId);
       if (categoryId && p.categoryId !== categoryId) continue;
+      if (p.at && Date.now() - Number(p.at) > 90_000) continue;
       const straightKm = haversineKm(lat, lng, p.lat, p.lng);
       const etaMin = etaMinutesFromKm(straightKm, rideType);
       if (etaMin > maxEtaMin) continue;

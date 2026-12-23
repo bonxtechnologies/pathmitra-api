@@ -4,9 +4,12 @@
  */
 const express = require('express');
 const routeTripService = require('../services/routeTripService');
+const routePathTemplateService = require('../services/routePathTemplateService');
 const rideSelfieService = require('../services/rideSelfieService');
 const settingsService = require('../services/settingsService');
 const { success } = require('../utils/response');
+const storage = require('../services/storageService');
+const prisma = require('../config/db');
 const { authenticate, requireRoles } = require('../middleware/auth');
 const { idempotency } = require('../middleware/idempotency');
 
@@ -28,6 +31,41 @@ const wrap = (fn) => async (req, res, next) => {
 
 router.get('/points', wrap(async (req, res) => {
   success(res, await routeTripService.listPoints(req.query));
+}));
+
+/** Partner fleet: save route stop addresses into PickupPoint for future search */
+router.post('/points/upsert', partner, wrap(async (req, res) => {
+  const stops = Array.isArray(req.body?.stops) ? req.body.stops : [];
+  success(res, await routeTripService.upsertPartnerPoints(req.user, stops), 'Stops saved for future search');
+}));
+
+/** Shared corridor paths (stops + road) — any partner can browse / reuse */
+router.get('/path-templates', wrap(async (req, res) => {
+  success(res, await routePathTemplateService.listTemplates(req.query));
+}));
+
+router.get('/path-templates/corridor', wrap(async (req, res) => {
+  success(
+    res,
+    await routePathTemplateService.getByCorridor(req.query.from || req.query.fromCity, req.query.to || req.query.toCity)
+  );
+}));
+
+router.get('/path-templates/:id', wrap(async (req, res) => {
+  const row = await routePathTemplateService.getById(req.params.id);
+  if (!row) {
+    const err = Object.assign(new Error('Path template not found'), { status: 404 });
+    throw err;
+  }
+  success(res, row);
+}));
+
+router.post('/path-templates', partner, wrap(async (req, res) => {
+  success(res, await routePathTemplateService.upsertTemplate(req.user, req.body || {}), 'Shared path saved', 201);
+}));
+
+router.post('/path-templates/:id/use', partner, wrap(async (req, res) => {
+  success(res, await routePathTemplateService.bumpUsage(req.params.id), 'Path selected');
 }));
 
 router.get('/settings', wrap(async (req, res) => {
@@ -54,14 +92,61 @@ router.get('/bookings/mine', passenger, wrap(async (req, res) => {
   success(res, await routeTripService.myBookings(req.user));
 }));
 
+/** Parcels addressed to me as receiver (route / shared) — before /bookings/:id */
+router.get('/bookings/incoming-parcels', passenger, wrap(async (req, res) => {
+  const parcelTrack = require('../services/parcelTrackService');
+  const activeOnly = req.query.active === '1' || req.query.active === 'true';
+  success(res, await parcelTrack.listIncomingRouteParcels(req.user, { activeOnly }));
+}));
+
+/** Sender: secure track link for route / shared parcel */
+router.post('/bookings/:id/track-link', passenger, wrap(async (req, res) => {
+  const parcelTrackLinkService = require('../services/parcelTrackLinkService');
+  success(res, await parcelTrackLinkService.createForRouteBooking(req.user, req.params.id), 'Track link ready', 201);
+}));
+
+router.delete('/bookings/:id/track-link', passenger, wrap(async (req, res) => {
+  const parcelTrackLinkService = require('../services/parcelTrackLinkService');
+  success(res, await parcelTrackLinkService.revokeForRouteBooking(req.user, req.params.id), 'Track link revoked');
+}));
+
 router.get('/bookings/:id', passenger, wrap(async (req, res) => {
   success(res, await routeTripService.bookingView(req.params.id, req.user));
+}));
+
+/** Passenger rates completed route / live-seat booking (same Success screen as city rides) */
+router.post('/bookings/:id/rating', passenger, wrap(async (req, res) => {
+  success(res, await routeTripService.rateBooking(req.user, req.params.id, req.body || {}), 'Rated', 201);
 }));
 
 /** Other-city passenger safety selfie (non-bus scheduled trips) */
 router.post('/bookings/:id/selfie', passenger, wrap(async (req, res) => {
   const out = await rideSelfieService.submitRouteBookingPassenger(req.user, req.params.id, req.body || {});
   success(res, out, 'Passenger safety selfie saved');
+}));
+
+router.get('/bookings/:id/avatar/:who', requireRoles('CUSTOMER', 'DRIVER'), wrap(async (req, res) => {
+  const who = String(req.params.who || '').toLowerCase();
+  if (who !== 'customer' && who !== 'driver') {
+    throw Object.assign(new Error('Not found'), { status: 404 });
+  }
+  const booking = await prisma.routeBooking.findUnique({
+    where: { id: req.params.id },
+    include: {
+      customer: { select: { userId: true, user: { select: { avatarUrl: true } } } },
+      trip: { select: { driver: { select: { userId: true, user: { select: { avatarUrl: true } } } } } },
+    },
+  });
+  if (!booking) throw Object.assign(new Error('Booking not found'), { status: 404 });
+  const customerUserId = booking.customer?.userId;
+  const driverUserId = booking.trip?.driver?.userId;
+  if (req.user.id !== customerUserId && req.user.id !== driverUserId) {
+    throw Object.assign(new Error('Forbidden'), { status: 403 });
+  }
+  const ref = who === 'customer' ? booking.customer?.user?.avatarUrl : booking.trip?.driver?.user?.avatarUrl;
+  if (!ref) throw Object.assign(new Error('No profile photo'), { status: 404 });
+  const ok = await storage.pipeToResponse(res, ref);
+  if (!ok) throw Object.assign(new Error('Profile photo missing'), { status: 404 });
 }));
 
 router.get('/bookings/:id/selfie/:side', requireRoles('CUSTOMER', 'DRIVER'), wrap(async (req, res) => {
@@ -82,7 +167,13 @@ router.get('/bookings/:id/cancel-preview', passenger, wrap(async (req, res) => {
 
 router.post('/bookings/:id/cancel', passenger, wrap(async (req, res) => {
   const out = await routeTripService.cancelBooking(req.user, req.params.id, req.body || {});
-  success(res, out, out.refund ? `Cancelled. ₹${out.refund} refunded to your wallet.` : 'Cancelled');
+  success(res, out, out.refund ? `Cancelled. ₹${out.refund} refunded to your original payment method.` : 'Cancelled');
+}));
+
+/** Partner cancels one passenger booking on their trip */
+router.post('/bookings/:id/partner-cancel', partner, wrap(async (req, res) => {
+  const out = await routeTripService.partnerCancelBooking(req.user, req.params.id, req.body || {});
+  success(res, out, 'Booking cancelled');
 }));
 
 /** Partner collects cash / UPI after drop (same idea as city rides) */
@@ -112,9 +203,20 @@ router.get('/mine', partner, wrap(async (req, res) => {
   success(res, await routeTripService.partnerTrips(req.user, { scope: req.query.scope }));
 }));
 
+/** Whole-vehicle / charter bookings for Requests list (not offer popup) */
+router.get('/charters/incoming', partner, wrap(async (req, res) => {
+  success(res, await routeTripService.partnerCharterInbox(req.user));
+}));
+
 router.post('/', partner, idempotency(false), wrap(async (req, res) => {
   const out = await routeTripService.publish(req.user, req.body || {});
   success(res, out, out.schedule ? `Repeating trip saved · ${out.trips.length} trip(s) published` : 'Trip published', 201);
+}));
+
+/** Edit upcoming SCHEDULED trip (stops / time / seats) — partner My trips */
+router.patch('/:id', partner, wrap(async (req, res) => {
+  const out = await routeTripService.updateTrip(req.user, req.params.id, req.body || {});
+  success(res, out, 'Trip updated');
 }));
 
 router.post('/schedules/:id/stop', partner, wrap(async (req, res) => {
@@ -189,6 +291,9 @@ router.get('/:id', passenger, wrap(async (req, res) => {
 
 router.post('/:id/book', passenger, idempotency(false), wrap(async (req, res) => {
   const booking = await routeTripService.book(req.user, req.params.id, req.body || {});
+  if (booking?.needsPayment) {
+    return success(res, booking, 'Complete UPI payment to confirm this booking', 201);
+  }
   success(res, booking, booking.status === 'WAITLIST' ? `Added to waitlist (#${booking.waitlistPosition})` : 'Booking confirmed', 201);
 }));
 
