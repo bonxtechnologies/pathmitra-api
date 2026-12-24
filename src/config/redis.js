@@ -19,6 +19,9 @@ let subClient = null;
 let mode = 'memory'; // 'redis' | 'memory'
 let lastError = null;
 let reconnecting = false;
+/** False after a command error (quota, timeout). Connection can stay "ready" while commands fail. */
+let commandsOk = true;
+let probeTimer = null;
 
 const memory = {
   kv: new Map(),
@@ -65,6 +68,7 @@ function attachHandlers(c, label) {
     reconnecting = false;
     mode = 'redis';
     lastError = null;
+    commandsOk = true;
   });
 }
 
@@ -100,6 +104,7 @@ async function connectRedis() {
 
     mode = 'redis';
     lastError = null;
+    commandsOk = true;
     console.log('[redis] connected (reconnect enabled)');
     return { mode };
   } catch (e) {
@@ -126,6 +131,32 @@ function isReady() {
   return mode === 'redis' && client != null && client.status === 'ready';
 }
 
+function commandsUsable() {
+  return isReady() && commandsOk;
+}
+
+function markCommandsDown(err) {
+  lastError = err?.message || String(err || 'redis command failed');
+  commandsOk = false;
+  if (probeTimer) return;
+  probeTimer = setInterval(() => {
+    if (!client || client.status !== 'ready') return;
+    client
+      .ping()
+      .then(() => {
+        commandsOk = true;
+        lastError = null;
+        clearInterval(probeTimer);
+        probeTimer = null;
+        console.log('[redis] commands recovered');
+      })
+      .catch((e) => {
+        lastError = e.message;
+      });
+  }, 15000);
+  if (typeof probeTimer.unref === 'function') probeTimer.unref();
+}
+
 function getClient() {
   return client;
 }
@@ -138,12 +169,20 @@ function getMode() {
   return mode;
 }
 
+/** True when Redis commands are succeeding. Connection-ready alone is not enough. */
+function commandsHealthy() {
+  if (!config.redisUrl) return false;
+  return commandsUsable();
+}
+
 async function safeRedis(fn, fallback) {
-  if (!isReady()) return typeof fallback === 'function' ? fallback() : fallback;
+  if (!commandsUsable()) return typeof fallback === 'function' ? fallback() : fallback;
   try {
     return await fn(client);
   } catch (e) {
-    lastError = e.message;
+    // A failed write used to fall back to memory while the next read still queried Redis
+    // and missed that in-memory value. Stay on memory until commands succeed again.
+    markCommandsDown(e);
     return typeof fallback === 'function' ? fallback() : fallback;
   }
 }
@@ -328,6 +367,7 @@ function stats() {
     ready: isReady(),
     reconnecting,
     lastError,
+    commandsOk,
     memoryKeys: memory.kv.size,
     urlConfigured: Boolean(config.redisUrl),
   };
@@ -340,6 +380,7 @@ module.exports = {
   getClient,
   getSubClient,
   getMode,
+  commandsHealthy,
   get,
   set,
   setNx,

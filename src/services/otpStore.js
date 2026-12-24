@@ -41,7 +41,8 @@ async function saveAndSend(phone, role = 'CUSTOMER') {
   // A fresh code gets fresh attempts (sends are already capped above)
   await redis.del(`otp:attempts:${phone}`);
 
-  // Audit row (hashed code) — never used to verify
+  // Hashed audit row. Also the verify fallback when Redis cannot return the code.
+  let persisted = false;
   try {
     await prisma.otpCode.create({
       data: {
@@ -50,8 +51,14 @@ async function saveAndSend(phone, role = 'CUSTOMER') {
         expiresAt: new Date(Date.now() + OTP_TTL_SEC() * 1000),
       },
     });
+    persisted = true;
   } catch (e) {
     console.warn('[otpStore] prisma write skipped:', e.message);
+  }
+  if (!persisted && !redis.commandsHealthy()) {
+    const err = new Error('Could not send OTP right now. Please try again.');
+    err.status = 503;
+    throw err;
   }
 
   if (!isTestPhone) {
@@ -85,8 +92,8 @@ async function verify(phone, code) {
     throw err;
   }
 
-  // Only the latest code sent to this number is valid, and only from Redis (no database fallback)
-  const stored = await redis.getJson(`otp:${phone}`);
+  // Latest code for this number. Redis is preferred; the hashed DB row covers a Redis miss.
+  const stored = await loadStoredOtp(phone);
   if (!stored?.codeHash || !safeEqual(stored.codeHash, hashCode(phone, code))) {
     throw require('../lib/i18n').appError('INVALID_OTP', 400);
   }
@@ -124,6 +131,22 @@ queue.define('sms.otp', async ({ phone, sealed, expiresAt }) => {
   if (expiresAt && Date.now() > expiresAt) return;
   await smsService.sendOtp(phone, unseal(sealed));
 });
+
+async function loadStoredOtp(phone) {
+  const stored = await redis.getJson(`otp:${phone}`);
+  if (stored?.codeHash) return stored;
+  try {
+    const row = await prisma.otpCode.findFirst({
+      where: { phone: String(phone), verified: false, expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: 'desc' },
+      select: { code: true },
+    });
+    if (row?.code) return { codeHash: row.code, role: stored?.role || null };
+  } catch (e) {
+    console.warn('[otpStore] db fallback skipped:', e.message);
+  }
+  return stored;
+}
 
 function hashCode(phone, code) {
   return crypto.createHmac('sha256', config.jwt.secret).update(`${phone}:${String(code).trim()}`).digest('hex');
