@@ -27,6 +27,7 @@ function validateEnv() {
       errors.push('ALLOW_PAYMENT_SIMULATION must be false in production');
     }
     if (!config.digilocker.clientId) warnings.push('DigiLocker not configured — partners must upload Aadhaar/DL photos');
+    if (!config.aadhaarKyc.token) warnings.push('SUREPASS_API_TOKEN missing — Aadhaar OTP and PAN verification are disabled in production');
     if (!config.googleMapsApiKey) warnings.push('GOOGLE_MAPS_API_KEY missing — places search uses fallback');
     if (config.sms.provider === 'msg91' && (!config.sms.msg91AuthKey || !config.sms.msg91TemplateId)) {
       errors.push('MSG91_AUTH_KEY and MSG91_TEMPLATE_ID are required when SMS_PROVIDER=msg91');
@@ -34,6 +35,12 @@ function validateEnv() {
     if (!config.metricsToken) warnings.push('METRICS_TOKEN not set — /metrics answers private IPs only');
     if (toSeconds(config.auth.accessTtl, 0) > 3600) {
       warnings.push('ACCESS_TOKEN_TTL above 1h — signed-out phones keep access longer');
+    }
+    if (toSeconds(config.auth.adminAccessTtl, 0) > 3600) {
+      warnings.push('ADMIN_ACCESS_TOKEN_TTL above 1h — a copied admin token stays usable longer');
+    }
+    if (config.auth.adminRefreshTtlHours > 24) {
+      warnings.push('ADMIN_REFRESH_TTL_HOURS above 24 — admin sessions last longer than a day');
     }
     if (process.env.OTP_TEST_PHONES) {
       warnings.push('OTP_TEST_PHONES is set — those numbers log in with a fixed code (keep only the store-review account)');

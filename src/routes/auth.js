@@ -7,6 +7,7 @@ const storage = require('../services/storageService');
 const { success, fail } = require('../utils/response');
 const { authenticate } = require('../middleware/auth');
 const deviceSessionService = require('../services/deviceSessionService');
+const adminSessionService = require('../services/adminSessionService');
 const { otpSendLimiter, otpSendIpLimiter, authLimiter, refreshLimiter } = require('../middleware/rateLimitRedis');
 const { normalizePhone } = require('../utils/phone');
 const { toSeconds } = require('../utils/duration');
@@ -120,6 +121,19 @@ router.post('/admin/otp/verify', canonicalPhone, authLimiter, async (req, res, n
     const data = await authService.adminLogin(phone, code, { ip: req.ip, userAgent: req.headers['user-agent'] });
     return success(res, data, 'Admin logged in');
   } catch (e) {
+    next(e);
+  }
+});
+
+/** New admin access token. The refresh secret rotates on every call. */
+router.post('/admin/refresh', refreshLimiter, async (req, res, next) => {
+  try {
+    const data = await adminSessionService.refresh(req.body?.refreshToken, { ip: req.ip });
+    return success(res, data);
+  } catch (e) {
+    if (e.code === 'REFRESH_INVALID') {
+      return res.status(e.status || 401).json({ success: false, message: e.message, code: e.code });
+    }
     next(e);
   }
 });
@@ -278,7 +292,7 @@ router.patch('/me', authenticate, async (req, res, next) => {
   }
 });
 
-/** Passenger / partner Aadhaar — OTP to account phone, then store hash + last4 */
+/** Passenger / partner Aadhaar — UIDAI OTP to the Aadhaar-linked mobile, then store hash + last4 */
 router.post('/me/aadhaar/otp', authenticate, otpSendIpLimiter, otpSendLimiter, async (req, res, next) => {
   try {
     const { aadhaar } = req.body || {};
@@ -301,7 +315,19 @@ router.post('/me/aadhaar/verify', authenticate, authLimiter, async (req, res, ne
   }
 });
 
-/** Partner PAN — OTP to account phone, then store panNumber + panVerifiedAt */
+/** Partner PAN — government PAN record + name match, then store panNumber + panVerifiedAt */
+router.post('/me/pan/gov-verify', authenticate, otpSendIpLimiter, otpSendLimiter, async (req, res, next) => {
+  try {
+    const { pan, name } = req.body || {};
+    if (!pan) return fail(res, 'PAN is required');
+    const user = await authService.verifyPanGov(req.user, pan, name);
+    return success(res, await respondUser(user), 'PAN verified');
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Legacy partner PAN OTP — older app builds. Government PAN check runs before the SMS. */
 router.post('/me/pan/otp', authenticate, otpSendIpLimiter, otpSendLimiter, async (req, res, next) => {
   try {
     const { pan } = req.body || {};

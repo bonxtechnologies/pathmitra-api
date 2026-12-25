@@ -15,9 +15,16 @@ async function idleHours() {
 }
 
 /** Admin panel tokens carry a session id; revoked or idle sessions are rejected */
-async function loadAdminSession(sid, userId) {
+async function loadAdminSession(sid, userId, { touch = true } = {}) {
   const session = await authCache.getSession(sid);
   if (!session || session.userId !== userId || session.revokedAt) return { error: 'Session signed out' };
+  if (session.refreshExpiresAt && new Date(session.refreshExpiresAt) < new Date()) {
+    await prisma.adminSession
+      .update({ where: { id: session.id }, data: { revokedAt: new Date(), revokedBy: 'REFRESH_EXPIRED' } })
+      .catch(() => {});
+    await authCache.forgetSession(session.id);
+    return { error: 'Session expired. Sign in again.' };
+  }
   const lastSeen = new Date(session.lastSeenAt).getTime();
   const idleMs = (await idleHours()) * 3600 * 1000;
   if (Date.now() - lastSeen > idleMs) {
@@ -27,7 +34,8 @@ async function loadAdminSession(sid, userId) {
     await authCache.forgetSession(session.id);
     return { error: 'Session expired after inactivity. Sign in again.' };
   }
-  if (Date.now() - lastSeen > SEEN_WRITE_MS) {
+  // Background polls must not keep an idle admin signed in.
+  if (touch && Date.now() - lastSeen > SEEN_WRITE_MS) {
     const touched = { ...session, lastSeenAt: new Date() };
     prisma.adminSession.update({ where: { id: session.id }, data: { lastSeenAt: touched.lastSeenAt } }).catch(() => {});
     authCache.putSession(touched).catch(() => {});
@@ -50,7 +58,9 @@ async function authenticate(req, res, next) {
     if (!user || !user.isActive) return fail(res, 'Unauthorized', 401);
 
     if (decoded.sid) {
-      const { session, error } = await loadAdminSession(decoded.sid, user.id);
+      const { session, error } = await loadAdminSession(decoded.sid, user.id, {
+        touch: req.get('x-admin-poll') !== '1',
+      });
       if (error) return fail(res, error, 401);
       req.adminSession = session;
     } else if (decoded.dsid) {

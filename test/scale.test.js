@@ -94,6 +94,7 @@ test('refresh rotates the token; replaying an old one after the grace window rev
   const redis = require('../src/config/redis');
   const hash = require('crypto').createHash('sha256').update(first.refreshToken.split('.')[1]).digest('hex');
   await redis.del(`auth:rt-grace:${first.sessionId}:${hash}`);
+  rows.get(first.sessionId).lastUsedAt = new Date(Date.now() - 301 * 1000);
   await assert.rejects(devices.refresh(first.refreshToken), /Sign in again/);
   assert.ok(rows.get(first.sessionId).revokedAt, 'device session revoked');
   await assert.rejects(devices.refresh(second.refreshToken), /Sign in again/);

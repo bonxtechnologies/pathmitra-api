@@ -1,7 +1,7 @@
 const prisma = require('../config/db');
 const config = require('../config');
 const redis = require('../config/redis');
-const { signToken } = require('../utils/jwt');
+const adminSessionService = require('./adminSessionService');
 const otpStore = require('./otpStore');
 const auditService = require('./auditService');
 const authCache = require('./authCache');
@@ -9,6 +9,8 @@ const deviceSessionService = require('./deviceSessionService');
 const permissions = require('../lib/permissions');
 const { normalizePhone } = require('../utils/phone');
 const { digitsOnly, isValidAadhaar, hashAadhaar, last4 } = require('../utils/aadhaar');
+const aadhaarOtpService = require('./aadhaarOtpService');
+const panVerifyService = require('./panVerifyService');
 
 const APP_ROLES = ['CUSTOMER', 'DRIVER'];
 const ADMIN_ROLES = ['ADMIN', 'SUPER_ADMIN'];
@@ -166,8 +168,8 @@ async function adminLogin(phone, code, { ip, userAgent } = {}) {
   });
 
   await authCache.forgetUser(user.id);
-  const token = signToken({ sub: user.id, role: user.role, sid: session.id });
-  return { token, user: withPermissions(user) };
+  const tokens = await adminSessionService.attachRefresh(user, session);
+  return { ...tokens, user: withPermissions(user) };
 }
 
 /** Admin user payload with effective permissions (what the panel uses to show/hide pages) */
@@ -224,8 +226,8 @@ async function verifyChangePhone(user, newPhone, code) {
 
 /**
  * Aadhaar OTP — passenger (Customer) or partner (Driver).
- * OTP goes to the account phone (UIDAI-linked mobile when integrated later).
- * Pending hash kept in Redis until verify; DB stores hash + last4 only.
+ * OTP is sent by UIDAI to the mobile linked with that Aadhaar, not the Path Mitra account phone.
+ * Pending hash + provider reference kept in Redis until verify; DB stores hash + last4 only.
  */
 async function assertAadhaarAvailable(hash, { customerId, driverId } = {}) {
   const [takenCustomer, takenDriver] = await Promise.all([
@@ -262,22 +264,27 @@ async function sendAadhaarOtp(user, aadhaarRaw) {
     driverId: user.driver?.id,
   });
 
-  const phone = normalizePhone(user.phone);
-  if (!phone) throw err('Mobile number missing on account', 400);
-
+  const sent = await aadhaarOtpService.send(user.id, aadhaar);
   const ttl = config.otp.expiryMinutes * 60;
   await redis.setJson(
-    `aadhaar:pending:${user.id}`,
+    aadhaarOtpService.pendingKey(user.id),
     {
       hash,
       last4: last4(aadhaar),
       role: user.driver ? 'DRIVER' : 'CUSTOMER',
+      provider: sent.provider,
+      referenceId: sent.referenceId,
+      mockCodeHash: sent.mockCodeHash || null,
       createdAt: new Date().toISOString(),
     },
     ttl
   );
 
-  return otpStore.saveAndSend(phone, 'AADHAAR_VERIFY');
+  return {
+    sent: true,
+    expiresInMinutes: sent.expiresInMinutes,
+    ...(sent.otp ? { otp: sent.otp, hint: sent.hint } : {}),
+  };
 }
 
 async function verifyAadhaar(user, aadhaarRaw, code) {
@@ -288,17 +295,13 @@ async function verifyAadhaar(user, aadhaarRaw, code) {
   const aadhaar = digitsOnly(aadhaarRaw);
   if (!isValidAadhaar(aadhaar)) throw err('Enter a valid 12-digit Aadhaar number');
 
-  const phone = normalizePhone(user.phone);
-  if (!phone) throw err('Mobile number missing on account', 400);
-
-  const verified = await otpStore.verify(phone, code);
-  if (verified?.role !== 'AADHAAR_VERIFY') throw err('Invalid or expired OTP', 400, 'INVALID_OTP');
-
-  const pending = await redis.getJson(`aadhaar:pending:${user.id}`);
+  const pending = await redis.getJson(aadhaarOtpService.pendingKey(user.id));
   const hash = hashAadhaar(aadhaar);
   if (!pending?.hash || pending.hash !== hash) {
     throw err('Aadhaar does not match the number you started verifying. Request a new OTP.');
   }
+
+  await aadhaarOtpService.verify(user.id, pending, code);
 
   await assertAadhaarAvailable(hash, {
     customerId: user.customer?.id,
@@ -328,7 +331,7 @@ async function verifyAadhaar(user, aadhaarRaw, code) {
     throw e;
   }
 
-  await redis.del(`aadhaar:pending:${user.id}`);
+  await redis.del(aadhaarOtpService.pendingKey(user.id));
   await authCache.forgetUser(user.id);
 
   return prisma.user.findUnique({ where: { id: user.id }, include: USER_INCLUDE });
@@ -344,7 +347,44 @@ function formatPan(raw) {
 }
 
 /**
- * Partner PAN OTP — code to account phone; pending PAN in Redis until verify.
+ * Partner PAN — government verification, then store panNumber + panVerifiedAt.
+ * Path Mitra SMS OTP is not used as proof of PAN ownership.
+ */
+async function verifyPanGov(user, panRaw, nameRaw) {
+  if (!user.driver) throw err('Partner profile required', 400);
+  const pan = formatPan(panRaw);
+  if (!PAN_RE.test(pan)) throw err('Enter a valid PAN (e.g. ABCDE1234F)');
+  const name = String(nameRaw || '').trim();
+  if (!name) throw err('Enter the name on your PAN card', 400);
+
+  const taken = await prisma.driver.findFirst({
+    where: { panNumber: pan, NOT: { id: user.driver.id } },
+    select: { id: true },
+  });
+  if (taken) throw err('This PAN is already linked to another partner', 409);
+
+  await panVerifyService.verify(pan, name);
+
+  try {
+    await prisma.driver.update({
+      where: { id: user.driver.id },
+      data: {
+        panNumber: pan,
+        panVerifiedAt: new Date(),
+      },
+    });
+  } catch (e) {
+    if (e?.code === 'P2002') throw err('This PAN is already linked to another partner', 409);
+    throw e;
+  }
+
+  await authCache.forgetUser(user.id);
+  return prisma.user.findUnique({ where: { id: user.id }, include: USER_INCLUDE });
+}
+
+/**
+ * Legacy PAN OTP — still checks the PAN against the government record first,
+ * then sends Path Mitra SMS for older app builds.
  */
 async function sendPanOtp(user, panRaw) {
   if (!user.driver) throw err('Partner profile required', 400);
@@ -356,6 +396,8 @@ async function sendPanOtp(user, panRaw) {
     select: { id: true },
   });
   if (taken) throw err('This PAN is already linked to another partner', 409);
+
+  await panVerifyService.verify(pan);
 
   const phone = normalizePhone(user.phone);
   if (!phone) throw err('Mobile number missing on account', 400);
@@ -526,4 +568,5 @@ module.exports = {
   verifyAadhaar,
   sendPanOtp,
   verifyPan,
+  verifyPanGov,
 };

@@ -758,8 +758,22 @@ async function completeRide(rideId) {
 
   await settleRide(ride, { finalFare, commissionPct, commissionAmt, driverEarning });
 
+  const retry = async (label, fn) => {
+    let last;
+    for (let i = 0; i < 3; i += 1) {
+      try {
+        return await fn();
+      } catch (e) {
+        last = e;
+        await new Promise((resolve) => setTimeout(resolve, 200 * (i + 1)));
+      }
+    }
+    console.warn(`[${label}] complete after ride failed:`, last?.message);
+    return null;
+  };
+
   // Referral: first completed trip completes PENDING invite (passenger and/or partner)
-  try {
+  await retry('referral', async () => {
     const referralService = require('./referralService');
     const customerUserId = ride.customer?.userId || updated?.customer?.userId;
     if (customerUserId) {
@@ -769,21 +783,17 @@ async function completeRide(rideId) {
     if (driverUserId) {
       await referralService.tryCompleteForReferee(driverUserId, 'first partner trip');
     }
-  } catch (e) {
-    console.warn('[referral] complete after ride failed:', e.message);
-  }
+  });
 
   // Partner incentives: credit daily / weekly / bonus tiers when ride milestones are hit
-  try {
+  await retry('incentive', async () => {
     const incentiveService = require('./incentiveService');
     await incentiveService.onRideCompleted({
       driverId: ride.driverId || updated?.driverId,
       completedAt: updated?.completedAt || ride.completedAt || new Date(),
       driver: ride.driver || updated?.driver,
     });
-  } catch (e) {
-    console.warn('[incentive] complete after ride failed:', e.message);
-  }
+  });
 
   return updated;
 }

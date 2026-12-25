@@ -126,6 +126,7 @@ const REUPLOAD_DOC_LABELS = {
   DRIVING_LICENCE: 'Driving licence',
   RC: 'Vehicle RC',
   INSURANCE: 'Insurance',
+  PUC: 'PUC certificate',
   VEHICLE_PHOTO: 'Vehicle photo',
   SELFIE: 'Selfie',
 };

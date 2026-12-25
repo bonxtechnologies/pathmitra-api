@@ -240,10 +240,56 @@ async function closeOpenQrs(rideId) {
   }
 }
 
+async function capturedCollectQr(rideId) {
+  return prisma.payment.findFirst({
+    where: { purpose: PURPOSE, referenceId: rideId, status: 'SUCCESS' },
+    orderBy: { createdAt: 'desc' },
+  });
+}
+
+async function refundQrPaidAfterCash(payment, razorpayPaymentId) {
+  const ride = await prisma.ride.findUnique({
+    where: { id: payment.referenceId },
+    include: { customer: true },
+  });
+  const paidVia = String(ride?.paidVia || '').toUpperCase();
+  if (!ride || paidVia === 'UPI_QR') return { skipped: true };
+  const payId = razorpayPaymentId || payment.razorpayPaymentId;
+  if (payId && payment.status !== 'REFUNDED') {
+    await prisma.payment.update({
+      where: { id: payment.id },
+      data: { status: 'SUCCESS', razorpayPaymentId: payId },
+    });
+  }
+  const fresh = await prisma.payment.findUnique({ where: { id: payment.id } });
+  const prepaid = require('./prepaidPayService');
+  const out = await prepaid.refundCaptured({
+    payment: { ...fresh, razorpayPaymentId: payId || fresh.razorpayPaymentId },
+    amount: Number(fresh.amount),
+    notes: `QR paid after cash for ${ride.rideNumber}`,
+  });
+  if (out.fallbackWallet && ride.customer?.userId) {
+    const wallet = await walletService.ensureWallet(ride.customer.userId);
+    await walletService.credit(
+      wallet.id,
+      Number(fresh.amount),
+      'REFUND',
+      ride.id,
+      `UPI QR refund after cash payment for ${ride.rideNumber}`
+    );
+  }
+  return out;
+}
+
 /** Partner confirms the passenger paid cash (commission was already booked as dues at completion) */
 async function confirmCash(rideId, driverId) {
   const ride = await loadForDriver(rideId, driverId);
   if (ride.paymentStatus === 'PAID') return getStatus(ride.id);
+  const paidQr = await capturedCollectQr(ride.id);
+  if (paidQr) {
+    await settleQrPayment(paidQr, paidQr.razorpayPaymentId);
+    return getStatus(ride.id);
+  }
   await closeOpenQrs(ride.id);
   await clearWalletCollectRequest(ride.id);
   const updated = await prisma.$transaction(async (tx) => {
@@ -407,7 +453,18 @@ async function settleQrPayment(payment, razorpayPaymentId) {
     if (claimed.count === 0) {
       // Repair: SUCCESS payment but missing RIDE_CREDIT (crash after claim)
       const ride = await tx.ride.findUnique({ where: { id: payment.referenceId }, include: { driver: true } });
-      if (!ride?.driver || ride.paymentStatus !== 'PAID' || ride.paidVia !== 'UPI_QR') return { duplicate: true };
+      if (ride?.paymentStatus === 'PAID' && String(ride.paidVia || '').toUpperCase() === 'CASH') {
+        return { refundCashRace: true };
+      }
+      if (!ride?.driver) return { duplicate: true };
+      if (ride.paymentStatus !== 'PAID' && ride.paymentStatus !== 'RELEASED') {
+        await tx.ride.updateMany({
+          where: { id: ride.id, paymentStatus: { notIn: ['PAID', 'RELEASED'] } },
+          data: { paymentStatus: 'PAID', paidVia: 'UPI_QR' },
+        });
+      } else if (ride.paidVia !== 'UPI_QR') {
+        return { duplicate: true };
+      }
       const wallet = await walletService.ensureWalletTx(tx, ride.driver.userId);
       const existing = await walletService.findDuplicate(tx, wallet.id, 'RIDE_CREDIT', ride.id, null);
       if (existing) return { duplicate: true };
@@ -434,6 +491,8 @@ async function settleQrPayment(payment, razorpayPaymentId) {
           },
         }
       );
+      const paidRide = await tx.ride.findUnique({ where: { id: ride.id }, include: { driver: true } });
+      await creditPromoIfNeeded(tx, paidRide);
       return { settled: true, repaired: true };
     }
 
@@ -446,7 +505,12 @@ async function settleQrPayment(payment, razorpayPaymentId) {
     });
     if (rideClaimed.count === 0) {
       console.warn('[razorpay] QR paid but ride already collected', ride.id, payment.id);
-      return { ignored: true, reason: 'ride_already_paid' };
+      const fresh = await tx.ride.findUnique({ where: { id: ride.id }, select: { paidVia: true } });
+      return {
+        ignored: true,
+        reason: 'ride_already_paid',
+        refundCashRace: String(fresh?.paidVia || '').toUpperCase() !== 'UPI_QR',
+      };
     }
 
     const wallet = await walletService.ensureWalletTx(tx, ride.driver.userId);
@@ -476,6 +540,12 @@ async function settleQrPayment(payment, razorpayPaymentId) {
     await creditPromoIfNeeded(tx, ride);
     return { settled: true, rideId: ride.id, rideNumber: ride.rideNumber };
   });
+
+  if (result?.refundCashRace) {
+    await refundQrPaidAfterCash(payment, razorpayPaymentId).catch((e) => {
+      console.warn('[razorpay] QR refund after cash failed', payment.id, e.message);
+    });
+  }
 
   // One ride outcome for the passenger is Trip completed. Fare collect is not a second inbox/push.
   // Wallet top-up, refunds, and penalties still notify through their own wallet flows.

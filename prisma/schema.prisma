@@ -367,15 +367,19 @@ model AdminUser {
 
 /// One admin panel login. Revoking it signs that device out immediately.
 model AdminSession {
-  id         String    @id @default(uuid())
-  userId     String
-  ip         String?
-  userAgent  String?
-  createdAt  DateTime  @default(now())
-  lastSeenAt DateTime  @default(now())
-  revokedAt  DateTime?
-  revokedBy  String?
-  user       User      @relation(fields: [userId], references: [id])
+  id               String    @id @default(uuid())
+  userId           String
+  ip               String?
+  userAgent        String?
+  createdAt        DateTime  @default(now())
+  lastSeenAt       DateTime  @default(now())
+  revokedAt        DateTime?
+  revokedBy        String?
+  /// SHA-256 of the current refresh secret. Null on sessions created before refresh tokens.
+  refreshHash      String?
+  prevHash         String?
+  refreshExpiresAt DateTime?
+  user             User      @relation(fields: [userId], references: [id])
 
   @@index([userId, revokedAt])
 }

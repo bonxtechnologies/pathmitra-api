@@ -16,7 +16,7 @@ const config = require('../config');
 const cache = require('../lib/cache');
 const { toSeconds } = require('../utils/duration');
 
-const GRACE_SEC = 30;
+const GRACE_SEC = 300;
 const sessKey = (id) => `auth:dev:${id}`;
 const graceKey = (id, hash) => `auth:rt-grace:${id}:${hash}`;
 
@@ -101,7 +101,12 @@ async function refresh(refreshToken, { ip } = {}, io) {
   const session = await prisma.deviceSession.findUnique({ where: { id } });
   if (!session || session.revokedAt || session.expiresAt < new Date()) throw err('Sign in again', 401, 'REFRESH_INVALID');
 
-  if (session.refreshHash !== hash) {
+  const lastUsed = session.lastUsedAt ? new Date(session.lastUsedAt).getTime() : 0;
+  const retryPrev =
+    session.refreshHash !== hash &&
+    session.prevHash === hash &&
+    Date.now() - lastUsed < GRACE_SEC * 1000;
+  if (session.refreshHash !== hash && !retryPrev) {
     // An old token came back after the grace window: someone else has a copy
     if (session.prevHash === hash) await revokeWhere({ id }, 'REFRESH_REUSE', io);
     throw err('Sign in again', 401, 'REFRESH_INVALID');
@@ -114,10 +119,18 @@ async function refresh(refreshToken, { ip } = {}, io) {
   }
 
   const nextSecret = secret();
-  // Compare-and-set: of two refreshes racing past the grace check, only one rotates
+  // Compare-and-set: of two refreshes racing past the grace check, only one rotates.
+  // retryPrev: Metro reload kept the previous refresh token after the server already rotated.
   const rotated = await prisma.deviceSession.updateMany({
-    where: { id, refreshHash: hash, revokedAt: null },
-    data: { refreshHash: sha(nextSecret), prevHash: hash, lastUsedAt: new Date(), ip: clip(ip, 64) || session.ip },
+    where: retryPrev
+      ? { id, prevHash: hash, revokedAt: null }
+      : { id, refreshHash: hash, revokedAt: null },
+    data: {
+      refreshHash: sha(nextSecret),
+      prevHash: retryPrev ? session.prevHash : hash,
+      lastUsedAt: new Date(),
+      ip: clip(ip, 64) || session.ip,
+    },
   });
   if (rotated.count === 0) {
     const raced = await redis.getJson(graceKey(id, hash));

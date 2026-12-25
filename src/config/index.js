@@ -52,7 +52,7 @@ module.exports = {
   databaseUrl: process.env.DATABASE_URL,
   jwt: {
     secret: process.env.JWT_SECRET || 'dev-secret',
-    /** Admin panel tokens (admin sessions also expire on inactivity) */
+    /** Legacy fallback only. New admin logins use auth.adminAccessTtl. */
     expiresIn: process.env.JWT_EXPIRES_IN || '7d',
   },
   /** Passenger / partner app sign-in: short access token + rotating refresh token per device */
@@ -60,6 +60,9 @@ module.exports = {
     accessTtl: process.env.ACCESS_TOKEN_TTL || '15m',
     refreshTtlDays: int(process.env.REFRESH_TOKEN_TTL_DAYS, 60),
     partnerSingleDevice: bool(process.env.PARTNER_SINGLE_DEVICE, true),
+    /** Admin panel: access token + rotating refresh. Default matches JWT_EXPIRES_IN so the live panel stays signed in until it ships refresh. */
+    adminAccessTtl: process.env.ADMIN_ACCESS_TOKEN_TTL || process.env.JWT_EXPIRES_IN || '7d',
+    adminRefreshTtlHours: int(process.env.ADMIN_REFRESH_TTL_HOURS, 12),
   },
   otp: {
     expiryMinutes: parseInt(process.env.OTP_EXPIRY_MINUTES || '10', 10),
@@ -149,6 +152,11 @@ module.exports = {
     baseUrl: process.env.DIGILOCKER_BASE_URL || 'https://api.digitallocker.gov.in/public/oauth2',
     /** Deep link the partner app listens on after consent */
     appReturnUrl: process.env.DIGILOCKER_APP_RETURN_URL || 'pathmitrapartner://digilocker',
+  },
+  /** UIDAI-linked Aadhaar OTP via Surepass. Blank token = mock in non-production only. */
+  aadhaarKyc: {
+    token: process.env.SUREPASS_API_TOKEN || process.env.AADHAAR_KYC_TOKEN || '',
+    baseUrl: process.env.SUREPASS_BASE_URL || 'https://kyc-api.surepass.io',
   },
   payouts: {
     minWithdrawal: Number(process.env.MIN_WITHDRAWAL || '1000'),

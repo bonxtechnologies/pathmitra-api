@@ -181,11 +181,21 @@ test('UPI QR payment credits the full fare to the partner exactly once', async (
         },
       },
       ride: {
-        findUnique: async () => ({ id: 'r-upi', rideNumber: 'PMU1', driverId: 'd-1', driver: { userId: 'u-drv' } }),
+        findUnique: async () => ({
+          id: 'r-upi',
+          rideNumber: 'PMU1',
+          driverId: 'd-1',
+          driver: { userId: 'u-drv' },
+          paymentStatus: claimed ? 'PAID' : 'PENDING',
+          paidVia: claimed ? 'UPI_QR' : null,
+        }),
         updateMany: async ({ data }) => {
           calls.push(['ride', data.paymentStatus, data.paidVia]);
           return { count: 1 };
         },
+      },
+      walletTransaction: {
+        findFirst: async () => (claimed ? { id: 'wt-1' } : null),
       },
     };
     return fn(tx);

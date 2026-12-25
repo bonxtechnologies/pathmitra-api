@@ -78,6 +78,14 @@ prisma.deviceSession.updateMany = async ({ where, data }) => {
   return { count: hit.length };
 };
 prisma.adminSession.update = async ({ where, data }) => Object.assign(sessions[where.id], data);
+prisma.adminSession.updateMany = async ({ where, data }) => {
+  const row = sessions[where.id];
+  if (!row || row.revokedAt) return { count: 0 };
+  if (where.refreshHash && row.refreshHash !== where.refreshHash) return { count: 0 };
+  if (where.prevHash && row.prevHash !== where.prevHash) return { count: 0 };
+  Object.assign(row, data);
+  return { count: 1 };
+};
 prisma.systemSetting.findUnique = async ({ where }) =>
   where.key === 'brand' ? { key: 'brand', value: { supportPhone: '1800-111-222', injected: 'nope' } } : null;
 prisma.systemSetting.findMany = async () => [
@@ -178,7 +186,20 @@ test('existing admins can log in to the admin panel', async () => {
   assert.equal(res.body.data.user.role, 'ADMIN');
   assert.deepEqual(res.body.data.user.permissions, ['pricing.edit']);
   assert.equal(res.body.data.user.isOwner, false);
+  assert.ok(res.body.data.token);
+  assert.match(res.body.data.refreshToken, /^s-.+\..+/);
+  assert.ok(res.body.data.expiresIn > 0);
   assert.ok(audits.some((a) => a.data.action === 'ADMIN_LOGIN' && a.data.hash));
+
+  const refreshed = await request(app).post('/api/auth/admin/refresh').send({ refreshToken: res.body.data.refreshToken });
+  assert.equal(refreshed.status, 200);
+  assert.ok(refreshed.body.data.token);
+  assert.notEqual(refreshed.body.data.refreshToken, res.body.data.refreshToken);
+
+  const panelAgain = await request(app)
+    .get('/api/admin/categories')
+    .set({ Authorization: `Bearer ${refreshed.body.data.token}` });
+  assert.equal(panelAgain.status, 200);
 });
 
 test('admin routes need an admin panel session, not just an admin role', async () => {

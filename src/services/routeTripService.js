@@ -389,7 +389,31 @@ async function bookPostpaidDues(tx, trip, booking) {
 async function releaseTx(tx, trip, booking, keep = booking.fare) {
   if (['RELEASED', 'REFUNDED', 'CANCELLED'].includes(booking.paymentStatus)) return;
   if (booking.paymentStatus === 'OFFLINE') {
-    await tx.routeBooking.update({ where: { id: booking.id }, data: { paymentStatus: 'RELEASED' } });
+    // Roadside cash: partner already holds the fare, same as city cash — take commission only.
+    let pct = Number(booking.commissionPct) || 0;
+    if (!(pct > 0)) {
+      const s = await settingsService.get('routeTrips');
+      pct = Number(s.commissionPct) || 0;
+    }
+    const commission = round2(booking.fare * pct / 100);
+    if (commission > 0) {
+      await walletTx(tx, trip.driver.userId, -commission, {
+        type: 'COMMISSION',
+        reference: `RBC:${booking.id}`,
+        notes: `Commission route ${trip.tripNumber} · ${booking.code}`,
+        driverId: trip.driverId,
+        allowNegative: true,
+      });
+      await ledger.postBookingCommission(tx, {
+        bookingId: booking.id,
+        code: booking.code,
+        commissionAmt: commission,
+      });
+    }
+    await tx.routeBooking.update({
+      where: { id: booking.id },
+      data: { paymentStatus: 'RELEASED', ...(pct > 0 && !(Number(booking.commissionPct) > 0) ? { commissionPct: pct } : {}) },
+    });
     return;
   }
   // Cash/UPI: dues booked at drop; collect endpoints mark RELEASED — do not settle here
@@ -503,6 +527,15 @@ async function confirmBookingCash(user, bookingId) {
   const booking = await loadCollectBooking(bookingId, user.driver.id);
   if (booking.paymentStatus === 'RELEASED') return bookingPaymentStatus(booking);
   if (booking.paymentStatus !== 'PENDING') throw bad('Nothing to collect for this booking', 409);
+  const paidQr = await prisma.payment.findFirst({
+    where: { purpose: ROUTE_QR_PURPOSE, referenceId: booking.id, status: 'SUCCESS' },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (paidQr) {
+    await settleBookingQrPayment(paidQr, paidQr.razorpayPaymentId);
+    const updated = await prisma.routeBooking.findUnique({ where: { id: booking.id } });
+    return bookingPaymentStatus(updated);
+  }
   await closeBookingQrs(booking.id);
   await prisma.$transaction(async (tx) => {
     if (booking.kind === 'PARCEL' && booking.paymentStatus === 'PENDING') {
@@ -587,7 +620,16 @@ async function settleBookingQrPayment(payment, razorpayPaymentId) {
       where: { id: payment.id, status: 'PENDING' },
       data: { status: 'SUCCESS', razorpayPaymentId },
     });
-    if (claimed.count === 0) return { duplicate: true };
+    if (claimed.count === 0) {
+      const booking = await tx.routeBooking.findUnique({ where: { id: payment.referenceId } });
+      const credited = booking
+        ? await tx.walletTransaction.findFirst({ where: { reference: `RBQ:${booking.id}`, type: 'RIDE_CREDIT' } })
+        : null;
+      if (booking && booking.paymentStatus === 'RELEASED' && !credited) {
+        return { ignored: true, reason: 'already_collected', refundCashRace: true };
+      }
+      return { duplicate: true };
+    }
 
     const booking = await tx.routeBooking.findUnique({
       where: { id: payment.referenceId },
@@ -604,7 +646,9 @@ async function settleBookingQrPayment(payment, razorpayPaymentId) {
       where: { id: booking.id, paymentStatus: 'PENDING' },
       data: { paymentStatus: 'RELEASED' },
     });
-    if (marked.count === 0) return { ignored: true, reason: 'already_collected' };
+    if (marked.count === 0) {
+      return { ignored: true, reason: 'already_collected', refundCashRace: true, paymentId: payment.id };
+    }
 
     await walletTx(tx, booking.trip.driver.userId, round2(payment.amount), {
       type: 'RIDE_CREDIT',
@@ -622,6 +666,44 @@ async function settleBookingQrPayment(payment, razorpayPaymentId) {
       vehicleCategory: booking.trip.vehicle?.category?.name || booking.trip.vehicle?.category?.slug || null,
     };
   });
+
+  if (result.refundCashRace) {
+    const prepaid = require('./prepaidPayService');
+    const fresh = await prisma.payment.findUnique({ where: { id: payment.id } });
+    const payId = razorpayPaymentId || fresh?.razorpayPaymentId;
+    if (fresh && payId && fresh.status !== 'REFUNDED') {
+      await prisma.payment.update({
+        where: { id: fresh.id },
+        data: { status: 'SUCCESS', razorpayPaymentId: payId },
+      });
+    }
+    const latest = await prisma.payment.findUnique({ where: { id: payment.id } });
+    const out = await prepaid.refundCaptured({
+      payment: { ...latest, razorpayPaymentId: payId || latest?.razorpayPaymentId },
+      amount: Number(latest?.amount || payment.amount),
+      notes: 'QR paid after cash for route booking',
+      bookingId: payment.referenceId,
+    }).catch((e) => {
+      console.warn('[razorpay] route QR refund after cash failed', payment.id, e.message);
+      return { fallbackWallet: true };
+    });
+    if (out?.fallbackWallet && payment.userId) {
+      const walletService = require('./walletService');
+      const wallet = await walletService.ensureWallet(payment.userId);
+      await walletService
+        .credit(
+          wallet.id,
+          Number(latest?.amount || payment.amount),
+          'REFUND',
+          null,
+          'UPI QR refund after cash payment',
+          null,
+          null,
+          { reference: `RBQRF:${payment.id}` }
+        )
+        .catch((e) => console.warn('[razorpay] route QR wallet fallback failed', e.message));
+    }
+  }
 
   if (result.settled) {
     const { t, getUserLocale } = require('../lib/notifyI18n');
@@ -2988,6 +3070,7 @@ async function addOffline(user, id, body = {}) {
         boardedAt: trip.stops[a].arrivedAt ? new Date() : null,
         paymentMethod: 'CASH',
         paymentStatus: 'OFFLINE',
+        commissionPct: Number(s.commissionPct) || 0,
       },
     });
   });
