@@ -298,9 +298,9 @@ router.get('/:id/cancel-preview', authenticate, async (req, res, next) => {
       where: { id: req.params.id },
       select: { id: true, customerId: true, driverId: true, status: true },
     });
-    if (!ride) return fail(res, 'Ride not found', 404);
+    if (!ride) return fail(res, 'Ride not found', 404, null, 'NOT_FOUND');
     const role = rideRole(ride, req.user, req);
-    if (!role || role === 'admin') return fail(res, 'Forbidden', 403);
+    if (!role || role === 'admin') return fail(res, 'Forbidden', 403, null, 'FORBIDDEN');
     return success(res, await rideService.cancelPreview(req.params.id, { role }));
   } catch (e) {
     next(e);
@@ -326,7 +326,7 @@ router.post('/:id/no-show/passenger', authenticate, requireRoles('DRIVER'), asyn
 /** Passenger: at agreed stop, partner never arrived. */
 router.post('/:id/no-show/partner', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
   try {
-    if (!req.user.customer?.id) return fail(res, 'Forbidden', 403);
+    if (!req.user.customer?.id) return fail(res, 'Forbidden', 403, null, 'FORBIDDEN');
     const { lat, lng } = req.body || {};
     const updated = await rideReliabilityService.passengerReportPartnerNoShow(
       req.params.id,
@@ -616,10 +616,10 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
       where: { id: req.params.id },
       include: RIDE_PUBLIC_INCLUDE,
     });
-    if (!ride) return fail(res, 'Ride not found', 404);
+    if (!ride) return fail(res, 'Ride not found', 404, null, 'NOT_FOUND');
     const role = rideRole(ride, req.user, req);
-    if (!role) return fail(res, 'Forbidden', 403);
-    if (role === 'admin') return fail(res, 'Rides are run by the passenger and partner. Admins can view them only.', 403);
+    if (!role) return fail(res, 'Forbidden', 403, null, 'FORBIDDEN');
+    if (role === 'admin') return fail(res, 'Rides are run by the passenger and partner. Admins can view them only.', 403, null, 'FORBIDDEN');
     const allowed = ALLOWED_BY_ROLE[role];
     if (!allowed.includes(status)) return fail(res, `You cannot set status ${status}`, 403);
 

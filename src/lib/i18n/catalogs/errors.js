@@ -50,6 +50,11 @@ module.exports = {
     'errors.WALLET_PAY_NOT_REQUESTED': 'Your partner has not requested a wallet payment.',
     'errors.RIDE_PREF_OFF': 'This ride type is turned off in Ride preferences.',
     'errors.SCHEDULED_RIDES_OFF': 'Scheduled rides are turned off in Ride preferences.',
+    'errors.CANCEL_NOT_ALLOWED': 'This ride can no longer be cancelled.',
+    'errors.PARTNER_NO_SHOW_LOCATION': 'Turn on location and stand at the agreed stop, then try again.',
+    'errors.PARTNER_NO_SHOW_TOO_FAR': 'Go to the agreed stop, then try again.',
+    'errors.PARTNER_NO_SHOW_WAIT': 'Wait a little longer for your partner, then try again.',
+    'errors.PARTNER_NO_SHOW_TOO_LATE': 'Partner no-show can only be reported before they arrive.',
   },
   hi: {
     'errors.UNAUTHORIZED': 'जारी रखने के लिए कृपया साइन इन करें।',
@@ -97,5 +102,10 @@ module.exports = {
     'errors.WALLET_PAY_NOT_REQUESTED': 'पार्टनर ने वॉलेट भुगतान का अनुरोध नहीं किया है।',
     'errors.RIDE_PREF_OFF': 'राइड प्रेफरेंसेस में यह राइड टाइप बंद है।',
     'errors.SCHEDULED_RIDES_OFF': 'राइड प्रेफरेंसेस में शेड्यूल्ड राइड बंद हैं।',
+    'errors.CANCEL_NOT_ALLOWED': 'यह राइड अब रद्द नहीं की जा सकती।',
+    'errors.PARTNER_NO_SHOW_LOCATION': 'लोकेशन चालू करें और सहमत स्टॉप पर खड़े होकर फिर कोशिश करें।',
+    'errors.PARTNER_NO_SHOW_TOO_FAR': 'सहमत स्टॉप पर जाएँ, फिर कोशिश करें।',
+    'errors.PARTNER_NO_SHOW_WAIT': 'पार्टनर के लिए थोड़ी देर और प्रतीक्षा करें, फिर कोशिश करें।',
+    'errors.PARTNER_NO_SHOW_TOO_LATE': 'पार्टनर के पहुँचने से पहले ही नो-शो दर्ज किया जा सकता है।',
   },
 };

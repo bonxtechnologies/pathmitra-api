@@ -15,8 +15,10 @@ const settingsService = require('./settingsService');
 const walletService = require('./walletService');
 const notificationService = require('./notificationService');
 const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
+const { appError } = require('../lib/i18n');
 
-function bad(message, status = 400) {
+function bad(message, status = 400, code = null, vars = null) {
+  if (code) return appError(code, status, vars, message);
   return Object.assign(new Error(message), { status });
 }
 
@@ -173,7 +175,7 @@ async function cancelWithFault(rideId, {
       category: true,
     },
   });
-  if (!existing) throw bad('Ride not found', 404);
+  if (!existing) throw bad('Ride not found', 404, 'NOT_FOUND');
   if (['COMPLETED', 'CANCELLED'].includes(existing.status)) {
     return existing;
   }
@@ -262,7 +264,7 @@ async function cancelPreview(rideId, { role } = {}) {
       enRouteAt: true,
     },
   });
-  if (!ride) throw bad('Ride not found', 404);
+  if (!ride) throw bad('Ride not found', 404, 'NOT_FOUND');
   const fees = await feesCfg();
   const status = String(ride.status || '');
   if (['REQUESTED', 'SEARCHING'].includes(status)) {
@@ -306,7 +308,7 @@ async function cancelPreview(rideId, { role } = {}) {
 
 async function handlePassengerCancel(rideId, { io } = {}) {
   const preview = await cancelPreview(rideId, { role: 'customer' });
-  if (!preview.canCancel) throw bad('This ride can no longer be cancelled', 409);
+  if (!preview.canCancel) throw bad('This ride can no longer be cancelled', 409, 'CANCEL_NOT_ALLOWED');
   return cancelWithFault(rideId, {
     fault: preview.faultIfCancel,
     cancelledBy: 'CUSTOMER',
@@ -392,29 +394,42 @@ async function passengerReportPartnerNoShow(rideId, customerId, { lat, lng, io }
     where: { id: rideId },
     include: { customer: true, driver: true },
   });
-  if (!ride || ride.customerId !== customerId) throw bad('Ride not found', 404);
+  if (!ride || ride.customerId !== customerId) throw bad('Ride not found', 404, 'NOT_FOUND');
   if (!['ASSIGNED', 'DRIVER_ARRIVING'].includes(ride.status)) {
-    throw bad('Partner no-show is only before they arrive at the stop', 409);
+    throw bad('Partner no-show is only before they arrive at the stop', 409, 'PARTNER_NO_SHOW_TOO_LATE');
   }
 
   const plat = Number(lat);
   const plng = Number(lng);
   if (!Number.isFinite(plat) || !Number.isFinite(plng)) {
-    throw bad('Share your location at the agreed stop', 400);
+    throw bad('Share your location at the agreed stop', 400, 'PARTNER_NO_SHOW_LOCATION');
   }
   const presentKm = Number(cfg.passengerPresentKm) || 0.25;
   const dist = haversineKm(plat, plng, ride.pickupLat, ride.pickupLng);
   if (dist > presentKm) {
-    throw bad(`Go to the agreed stop (within ${Math.round(presentKm * 1000)} m) to report partner no-show`, 409);
+    throw bad(
+      `Go to the agreed stop (within ${Math.round(presentKm * 1000)} m) to report partner no-show`,
+      409,
+      'PARTNER_NO_SHOW_TOO_FAR',
+      { meters: Math.round(presentKm * 1000) }
+    );
   }
 
-  const assignedAt = ride.assignedAt ? new Date(ride.assignedAt).getTime() : Date.now();
+  const assignedAt = ride.assignedAt
+    ? new Date(ride.assignedAt).getTime()
+    : ride.enRouteAt
+      ? new Date(ride.enRouteAt).getTime()
+      : ride.createdAt
+        ? new Date(ride.createdAt).getTime()
+        : 0;
   // Allow claim after acceptResponse + a buffer (partner had time to move / arrive)
   const responseSec = Math.max(60, Number(cfg.acceptResponseSec) || 90);
   const minWaitMs = (responseSec + 180) * 1000;
-  if (Date.now() - assignedAt < minWaitMs) {
+  if (assignedAt && Date.now() - assignedAt < minWaitMs) {
     const left = Math.ceil((minWaitMs - (Date.now() - assignedAt)) / 60000);
-    throw bad(`Wait about ${left} more min for your partner before reporting`, 409);
+    throw bad(`Wait about ${left} more min for your partner before reporting`, 409, 'PARTNER_NO_SHOW_WAIT', {
+      minutes: left,
+    });
   }
 
   return cancelWithFault(rideId, {
