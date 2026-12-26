@@ -1,5 +1,5 @@
 /**
- * SMS delivery — provider chosen by SMS_PROVIDER (console | sns | msg91).
+ * SMS delivery — provider chosen by SMS_PROVIDER (console | sns | msg91 | brevo).
  * India requires DLT-registered sender ID + template for transactional SMS.
  */
 const config = require('../config');
@@ -62,6 +62,39 @@ async function sendOtpViaMsg91(phone, code) {
   return { provider: 'msg91', id: body.request_id || null };
 }
 
+async function sendViaBrevo(phone, message) {
+  if (!config.sms.brevoApiKey) {
+    throw new Error('BREVO_API_KEY is required');
+  }
+  const sender = String(config.sms.brevoSender || 'PTHMTR').replace(/[^A-Za-z0-9]/g, '').slice(0, 11) || 'PTHMTR';
+  const res = await breaker.fetch(
+    'sms',
+    'https://api.brevo.com/v3/transactionalSMS/send',
+    {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'api-key': config.sms.brevoApiKey,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        sender,
+        recipient: toE164(phone),
+        content: message,
+        type: 'transactional',
+        tag: 'otp',
+        unicodeEnabled: /[^\x00-\x7F]/.test(message),
+      }),
+    },
+    6000
+  );
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`Brevo SMS failed: ${body.message || body.code || res.status}`);
+  }
+  return { provider: 'brevo', id: body.messageId ? String(body.messageId) : null };
+}
+
 async function sendOtp(phone, code) {
   const minutes = config.otp.expiryMinutes;
   const message = `${code} is your Path Mitra India verification code. Valid for ${minutes} minutes. Do not share it with anyone.`;
@@ -70,6 +103,8 @@ async function sendOtp(phone, code) {
       return sendViaSns(phone, message);
     case 'msg91':
       return sendOtpViaMsg91(phone, code);
+    case 'brevo':
+      return sendViaBrevo(phone, message);
     default:
       if (config.isProd) {
         console.error('[sms] SMS_PROVIDER=console in production — OTP not delivered');
@@ -80,11 +115,12 @@ async function sendOtp(phone, code) {
 }
 
 /**
- * Free-text alert SMS (SOS). SNS sends it as-is; MSG91 needs a DLT flow template, so until one is
+ * Free-text alert SMS (SOS). SNS and Brevo send it as-is; MSG91 needs a DLT flow template, so until one is
  * registered the message is logged instead of silently dropped.
  */
 async function sendText(phone, message) {
   if (config.sms.provider === 'sns') return sendViaSns(phone, message);
+  if (config.sms.provider === 'brevo') return sendViaBrevo(phone, message);
   console.log(`[sms:${config.sms.provider === 'msg91' ? 'msg91-no-template' : 'console'}] ${toE164(phone)} → ${message}`);
   return { provider: 'console', id: null };
 }

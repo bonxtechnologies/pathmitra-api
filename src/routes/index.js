@@ -60,9 +60,9 @@ const DEFAULT_BRAND = {
   emergencyNumber: '112',
   address: '',
   workingHours: '',
-  websiteUrl: 'https://pathmitra.in',
-  termsUrl: 'https://pathmitra.in/terms',
-  privacyUrl: 'https://pathmitra.in/privacy',
+  websiteUrl: 'https://pathmitraindia.com',
+  termsUrl: 'https://pathmitraindia.com/terms',
+  privacyUrl: 'https://pathmitraindia.com/privacy',
   playStorePassenger: '',
   appStorePassenger: '',
   playStorePartner: '',
@@ -117,12 +117,17 @@ async function buildAppConfig() {
     if (/Url$|^playStore|^appStore/.test(key) && !isHttpsUrl(v)) continue;
     brand[key] = v;
   }
+  const rewritePublicHost = (url) =>
+    String(url || '').replace(/^https:\/\/(?:www\.)?pathmitra\.in(?=\/|$)/i, 'https://pathmitraindia.com');
+  brand.websiteUrl = rewritePublicHost(brand.websiteUrl) || DEFAULT_BRAND.websiteUrl;
+  brand.termsUrl = rewritePublicHost(brand.termsUrl) || DEFAULT_BRAND.termsUrl;
+  brand.privacyUrl = rewritePublicHost(brand.privacyUrl) || DEFAULT_BRAND.privacyUrl;
 
   const a = objectValue(byKey.announcement);
   const announcement = a.active && String(a.text || '').trim()
     ? {
         text: String(a.text).trim().slice(0, 200),
-        link: a.link && isSafeLink(a.link) ? String(a.link).trim() : null,
+        link: a.link && isSafeLink(a.link) ? rewritePublicHost(String(a.link).trim()) : null,
         tone: ['info', 'success', 'warning'].includes(a.tone) ? a.tone : 'info',
         places: Array.isArray(a.places) ? a.places.filter((p) => ANNOUNCEMENT_PLACES.includes(p)) : ANNOUNCEMENT_PLACES,
       }

@@ -61,7 +61,7 @@ module.exports = {
     refreshTtlDays: int(process.env.REFRESH_TOKEN_TTL_DAYS, 60),
     partnerSingleDevice: bool(process.env.PARTNER_SINGLE_DEVICE, true),
     /** Admin panel: access token + rotating refresh. Default matches JWT_EXPIRES_IN so the live panel stays signed in until it ships refresh. */
-    adminAccessTtl: process.env.ADMIN_ACCESS_TOKEN_TTL || process.env.JWT_EXPIRES_IN || '7d',
+    adminAccessTtl: process.env.ADMIN_ACCESS_TOKEN_TTL || '15m',
     adminRefreshTtlHours: int(process.env.ADMIN_REFRESH_TTL_HOURS, 12),
   },
   otp: {
@@ -69,7 +69,7 @@ module.exports = {
     devMode: process.env.OTP_DEV_MODE === 'true',
   },
   sms: {
-    /** console | sns | msg91 */
+    /** console | sns | msg91 | brevo */
     provider: process.env.SMS_PROVIDER || 'console',
     senderId: process.env.SMS_SENDER_ID || 'PTHMTR',
     snsSmsType: process.env.SNS_SMS_TYPE || 'Transactional',
@@ -78,8 +78,19 @@ module.exports = {
     dltTemplateId: process.env.SMS_DLT_TEMPLATE_ID || '',
     msg91AuthKey: process.env.MSG91_AUTH_KEY || '',
     msg91TemplateId: process.env.MSG91_TEMPLATE_ID || '',
+    brevoApiKey: process.env.BREVO_API_KEY || '',
+    brevoSender: process.env.BREVO_SMS_SENDER || process.env.SMS_SENDER_ID || 'PTHMTR',
   },
   corsOrigins: (process.env.CORS_ORIGINS || '*').split(',').map((s) => s.trim()),
+  corsAllowlist: [
+    'https://pathmitra-admin.vercel.app',
+    'https://pathmitra-web.vercel.app',
+    'https://admin.pathmitra.in',
+    'https://pathmitra.in',
+    'https://www.pathmitra.in',
+    'https://pathmitraindia.com',
+    'https://www.pathmitraindia.com',
+  ],
   razorpay: {
     keyId: process.env.RAZORPAY_KEY_ID || '',
     keySecret: process.env.RAZORPAY_KEY_SECRET || '',
@@ -172,11 +183,11 @@ module.exports = {
   /** Passenger refer & earn (ride-only wallet credit) */
   referrals: {
     rewardAmount: Number(process.env.REFERRAL_REWARD || '200'),
-    shareBaseUrl: process.env.REFERRAL_SHARE_BASE || 'https://pathmitra.in/ref',
+    shareBaseUrl: process.env.REFERRAL_SHARE_BASE || 'https://pathmitraindia.com/ref',
   },
   /** Parcel live-track share links (HTTPS → app or single web screen) */
   parcelTrack: {
-    shareBaseUrl: process.env.PARCEL_TRACK_SHARE_BASE || 'https://pathmitra.in/p',
+    shareBaseUrl: process.env.PARCEL_TRACK_SHARE_BASE || 'https://pathmitraindia.com/p',
     /** Max link lifetime from create (hours) */
     maxAgeHours: Number(process.env.PARCEL_TRACK_MAX_AGE_HOURS || '48'),
     /** Keep link usable this many hours after COMPLETED */

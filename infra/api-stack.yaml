@@ -20,6 +20,8 @@ Metadata:
         Parameters: [DbInstanceClass, DbAllocatedStorage, DbMultiAz, UseRdsProxy, ReadReplicaInstanceClass, CacheNodeType, CacheOnlyNodeType]
       - Label: { default: CI/CD (optional) }
         Parameters: [GitHubOidcProviderArn, GitHubRepo]
+      - Label: { default: Alarms (optional) }
+        Parameters: [AlarmEmail]
 
 Parameters:
   EnvName:
@@ -94,8 +96,9 @@ Parameters:
     Default: 50
   DbMultiAz:
     Type: String
-    Default: 'false'
+    Default: 'true'
     AllowedValues: ['true', 'false']
+    Description: Production default is Multi-AZ so an AZ outage fails over instead of taking the API down
   CacheNodeType:
     Type: String
     Default: cache.t4g.small
@@ -106,11 +109,17 @@ Parameters:
   GitHubRepo:
     Type: String
     Default: PATHMITRA/pathmitra-api
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Email for CloudWatch alarms. Leave blank to create alarms without notifications. Confirm the SNS subscription after deploy.
 
 Conditions:
   CreateDeployRole: !Not [!Equals [!Ref GitHubOidcProviderArn, '']]
   CreateRdsProxy: !Equals [!Ref UseRdsProxy, 'true']
   CreateReadReplica: !Not [!Equals [!Ref ReadReplicaInstanceClass, '']]
+  CreateAlarmTopic: !Not [!Equals [!Ref AlarmEmail, '']]
+  WorkersEnabled: !Not [!Equals [!Ref WorkerInstances, 0]]
 
 Resources:
   # ---------- Network ----------
@@ -465,6 +474,7 @@ Resources:
         why: Core Redis - Socket.IO adapter, dispatch zone locks, OTP codes, rate limits, sessions, job queues, live partner locations.
         must: [TLS in transit (app uses rediss://), noeviction]
     Properties:
+      ReplicationGroupId: !Sub 'pm-${EnvName}-core'
       ReplicationGroupDescription: !Sub 'pathmitra-${EnvName} redis'
       Engine: redis
       EngineVersion: '7.1'
@@ -484,6 +494,7 @@ Resources:
       com.aws.cloudformation.Context:
         why: Evictable cache (identity, settings, search, ETAs) - REDIS_CACHE_URL. Safe to lose; the app falls back to Postgres and flushes it after reconnecting.
     Properties:
+      ReplicationGroupId: !Sub 'pm-${EnvName}-cache'
       ReplicationGroupDescription: !Sub 'pathmitra-${EnvName} cache'
       Engine: redis
       EngineVersion: '7.1'
@@ -701,7 +712,7 @@ Resources:
       Protocol: HTTP
       Port: 4000
       TargetType: instance
-      HealthCheckPath: /health
+      HealthCheckPath: /health/ready
       HealthCheckIntervalSeconds: 15
       HealthyThresholdCount: 2
       UnhealthyThresholdCount: 3
@@ -718,7 +729,7 @@ Resources:
       Protocol: HTTP
       Port: 4000
       TargetType: instance
-      HealthCheckPath: /health
+      HealthCheckPath: /health/ready
       HealthCheckIntervalSeconds: 15
       HealthyThresholdCount: 2
       UnhealthyThresholdCount: 3
@@ -845,6 +856,195 @@ Resources:
             Compress: true
             CachePolicyId: !Ref PublicConfigCachePolicy
 
+  # ---------- Alarms ----------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateAlarmTopic
+    Properties:
+      DisplayName: !Sub 'pathmitra-${EnvName} alarms'
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref AlarmEmail }
+  Alb5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-alb-5xx'
+      AlarmDescription: API load balancer is returning 5xx. Check API health, RDS and Redis.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+      OKActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  AlbLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-alb-latency'
+      AlarmDescription: API p95 latency is above 1 second.
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      ExtendedStatistic: p95
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  ApiUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-api-unhealthy'
+      AlarmDescription: One or more API instances failed /health/ready (DB or Redis).
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt TargetGroup.TargetGroupFullName }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  RealtimeUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-realtime-unhealthy'
+      AlarmDescription: One or more realtime instances failed /health/ready.
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt RealtimeTargetGroup.TargetGroupFullName }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  WorkerCapacityAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: WorkersEnabled
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-worker-capacity'
+      AlarmDescription: Worker group has fewer in-service instances than requested. Dispatch, SMS and outbox may stall.
+      Namespace: AWS/AutoScaling
+      MetricName: GroupInServiceInstances
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: !Ref WorkerInstances
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - { Name: AutoScalingGroupName, Value: !Ref WorkerGroup }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  RdsCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-rds-cpu'
+      AlarmDescription: Postgres CPU is high. Scale the instance or add a read replica before users feel it.
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 75
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !Ref Database }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  RdsConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-rds-connections'
+      AlarmDescription: Postgres connections are high. Turn on RDS Proxy before adding more API servers.
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !Ref Database }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  RdsStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-rds-storage'
+      AlarmDescription: Postgres free storage is under 5 GB.
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 5368709120
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !Ref Database }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  CoreRedisCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-redis-core-cpu'
+      AlarmDescription: Core Redis CPU is high. Live GPS, OTP and dispatch locks depend on this node.
+      Namespace: AWS/ElastiCache
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: CacheClusterId, Value: !Sub 'pm-${EnvName}-core-001' }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  CoreRedisMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-redis-core-memory'
+      AlarmDescription: Core Redis memory is high. This cluster uses noeviction, so writes will fail if it fills.
+      Namespace: AWS/ElastiCache
+      MetricName: DatabaseMemoryUsagePercentage
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 75
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: CacheClusterId, Value: !Sub 'pm-${EnvName}-core-001' }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+  CoreRedisEvictionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'pathmitra-${EnvName}-redis-core-evictions'
+      AlarmDescription: Core Redis evicted keys. Locks, OTP or GPS may already be wrong.
+      Namespace: AWS/ElastiCache
+      MetricName: Evictions
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - { Name: CacheClusterId, Value: !Sub 'pm-${EnvName}-core-001' }
+      AlarmActions: !If [CreateAlarmTopic, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
   # ---------- CI/CD ----------
   GitHubDeployRole:
     Type: AWS::IAM::Role
@@ -921,3 +1121,7 @@ Outputs:
   DeployRoleArn:
     Condition: CreateDeployRole
     Value: !GetAtt GitHubDeployRole.Arn
+  AlarmTopicArn:
+    Condition: CreateAlarmTopic
+    Description: Confirm the email subscription, then use this topic for extra alarms
+    Value: !Ref AlarmTopic

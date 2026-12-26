@@ -14,7 +14,7 @@ test('every spelling of a mobile number becomes the same 10 digits', () => {
 });
 
 test('settings links must be https or a site path', () => {
-  assert.ok(isSafeLink('https://pathmitra.in/offer'));
+  assert.ok(isSafeLink('https://pathmitraindia.com/offer'));
   assert.ok(isSafeLink('/services'));
   for (const v of ['javascript:alert(1)', 'data:text/html,x', '//evil.com', 'http://pathmitra.in']) {
     assert.equal(isSafeLink(v), false, v);
@@ -22,7 +22,7 @@ test('settings links must be https or a site path', () => {
   assert.throws(() => validateSetting('announcement', { text: 'Hi', link: 'javascript:alert(1)' }), /https/);
   assert.throws(() => validateSetting('brand', { facebookUrl: 'javascript:alert(1)' }), /https/);
   assert.throws(() => validateSetting('brand', { supportEmail: '<script>' }), /email/);
-  assert.doesNotThrow(() => validateSetting('brand', { websiteUrl: 'https://pathmitra.in', supportPhone: '1800-111-222' }));
+  assert.doesNotThrow(() => validateSetting('brand', { websiteUrl: 'https://pathmitraindia.com', supportPhone: '1800-111-222' }));
   assert.throws(() => validateSetting('fees', { blob: 'x'.repeat(50 * 1024) }), /too large/);
 });
 
@@ -34,6 +34,32 @@ test('ride payloads never carry bank, KYC, push-token or email fields', () => {
   for (const f of ['fcmToken', 'email', 'wallet']) {
     assert.equal(PARTY_USER.select[f], undefined, f);
   }
+});
+
+test('publicDriver masks PAN and bank and drops push tokens', () => {
+  const { publicDriver, publicUser } = require('../src/utils/aadhaar');
+  const driver = publicDriver({
+    aadhaarHash: 'secret-hash',
+    panNumber: 'ABCDE1234F',
+    bankAccountNo: '50100234567890',
+    fcmToken: 'push-secret',
+    user: { id: 'u1', name: 'Pat', fcmToken: 'nested-push' },
+  });
+  assert.equal(driver.aadhaarHash, undefined);
+  assert.equal(driver.fcmToken, undefined);
+  assert.equal(driver.panNumber, 'ABCDE****F');
+  assert.equal(driver.bankAccountNo, 'XXXXXXXXXX7890');
+  assert.equal(driver.user.fcmToken, undefined);
+  const user = publicUser({ id: 'u1', fcmToken: 'push-secret', googleId: null, phone: '9000000001' });
+  assert.equal(user.fcmToken, undefined);
+});
+
+test('partner ride offers never include the start PIN', () => {
+  const { presentOffer, stripSecrets } = require('../src/lib/ridePresent');
+  const ride = { id: 'r1', startPin: '4321', receiverPhone: '9000000001', customer: { user: { name: 'Asha' } } };
+  assert.equal(presentOffer(ride).startPin, undefined);
+  assert.equal(presentOffer(ride).receiverPhone, undefined);
+  assert.equal(stripSecrets(ride).startPin, undefined);
 });
 
 test('adminDriver strips aadhaarHash, masks PAN/bank, and drops storage refs in KYC remarks', () => {

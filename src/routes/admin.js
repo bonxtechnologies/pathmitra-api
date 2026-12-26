@@ -707,7 +707,7 @@ router.get('/rides', need('rides.view'), async (req, res, next) => {
       rides.map((r) => {
         const base = !r.driver || active.includes(r.status) ? r : { ...r, driver: { id: r.driver.id, user: r.driver.user } };
         // Never expose selfie storage refs — status flags only (images are not downloadable)
-        const { passengerSelfieUrl: _ps, partnerSelfieUrl: _ds, ...clean } = base;
+        const { passengerSelfieUrl: _ps, partnerSelfieUrl: _ds, startPin: _pin, ...clean } = base;
         return { ...clean, selfie: rideSelfieService.gate(r, safety) };
       })
     );

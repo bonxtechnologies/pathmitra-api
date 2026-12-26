@@ -118,12 +118,21 @@ function sanitizeKycDocuments(docs) {
 /** Strip secrets before sending driver to apps */
 function publicDriver(driver) {
   if (!driver) return driver;
-  const { aadhaarHash, ...rest } = driver;
+  const { aadhaarHash, fcmToken, user, ...rest } = driver;
   return {
     ...rest,
+    panNumber: driver.panNumber ? maskPan(driver.panNumber) : driver.panNumber,
+    bankAccountNo: driver.bankAccountNo ? maskBankAccountNo(driver.bankAccountNo) : driver.bankAccountNo,
     aadhaarVerified: Boolean(driver.aadhaarVerifiedAt),
     panVerified: Boolean(driver.panVerifiedAt),
+    ...(user !== undefined && { user: publicUserRecord(user) }),
   };
+}
+
+function publicUserRecord(user) {
+  if (!user) return user;
+  const { fcmToken, googleId, ...rest } = user;
+  return rest;
 }
 
 /**
@@ -155,8 +164,9 @@ function adminDriver(driver) {
 function publicUser(user) {
   if (!user) return user;
   const authProvider = user.googleId ? 'GOOGLE' : user.phone ? 'PHONE' : null;
+  const { fcmToken, ...safeUser } = user;
   const base = {
-    ...user,
+    ...safeUser,
     authProvider,
     emailLocked: Boolean(user.googleId && user.email),
   };

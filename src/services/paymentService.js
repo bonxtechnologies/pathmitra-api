@@ -89,6 +89,22 @@ function safeEqual(a, b) {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
+/** Confirm Razorpay actually captured this payment for the expected order and amount. */
+async function assertCapturedPayment(razorpayPaymentId, orderId, amountRupees) {
+  if (!razorpay || !razorpayPaymentId) throw bad('Payment verification failed');
+  const captured = await breaker.razorpay(() => razorpay.payments.fetch(String(razorpayPaymentId)));
+  const expected = Math.round(Number(amountRupees) * 100);
+  if (
+    !captured ||
+    captured.status !== 'captured' ||
+    String(captured.order_id || '') !== String(orderId) ||
+    Number(captured.amount) !== expected
+  ) {
+    throw bad('Payment verification failed');
+  }
+  return captured;
+}
+
 function verifyCheckoutSignature(orderId, paymentId, signature) {
   const expected = crypto
     .createHmac('sha256', config.razorpay.keySecret)
@@ -251,6 +267,7 @@ async function confirmTopup(userId, { paymentId, razorpayOrderId, razorpayPaymen
     if (orderId !== payment.razorpayOrderId || !verifyCheckoutSignature(orderId, razorpayPaymentId, razorpaySignature)) {
       throw bad('Payment verification failed');
     }
+    await assertCapturedPayment(razorpayPaymentId, orderId, payment.amount);
   } else if (config.isProd || !config.allowPaymentSimulation) {
     throw bad('Payments are not configured', 503);
   }
@@ -511,6 +528,7 @@ module.exports = {
   claimWebhookEvent,
   verifyWebhookSignature,
   verifyCheckoutSignature,
+  assertCapturedPayment,
   getPaymentForCheckout,
   recheckTopup,
   ensureRazorpayCustomer,

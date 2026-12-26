@@ -186,7 +186,7 @@ async function send(userId, aadhaar) {
     referenceId: 'mock',
     mockCodeHash: hashCode(userId, code),
     expiresInMinutes: config.otp.expiryMinutes,
-    ...(config.otp.devMode ? { otp: code, hint: 'OTP_DEV_MODE enabled · mock UIDAI OTP' } : {}),
+    // Mock OTP is logged on the server only — never returned to the app.
     ttl,
   };
 }

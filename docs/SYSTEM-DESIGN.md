@@ -285,7 +285,7 @@ These are estimates; k6 results (section 15) fix the exact server counts.
 | Dispatch zones | `Ride.dispatchZone` = H3 resolution-4 cell of the pickup; lock `pm:lock:dispatch:<zone>`; add worker instances and zones spread across them. Metric `dispatch_searching{zone}` |
 | GPS partitions | `RideLocation_YYYYMM` tables; created 2 months ahead; months older than the retention setting are exported to `s3://<archive>/archive/ride_location/month=YYYY-MM/` then dropped (legal-hold rides kept) |
 | Tracing | Install the `@opentelemetry/*` packages listed in `src/tracing.js`, set `OTEL_EXPORTER_OTLP_ENDPOINT` (ADOT collector → X-Ray) |
-| AWS stack | Set `WorkerInstances=1`, `RealtimeMinInstances=2` after the first release; `UseRdsProxy=true` above ~6 API instances; `ReadReplicaInstanceClass` for heavy admin reporting. Validate with `cfn-lint infra/api-stack.yaml` and `node scripts/check-template-refs.js` |
+| AWS stack | After the first release set `MinInstances=2`, `RealtimeMinInstances=2`, `WorkerInstances=2`. `DbMultiAz` defaults to true. ALB checks `/health/ready`. Set `AlarmEmail` before public launch. `UseRdsProxy=true` above ~6 API instances; `ReadReplicaInstanceClass` for heavy admin reporting. Validate with `cfn-lint infra/api-stack.yaml` and `node scripts/check-template-refs.js`. Render is demo only. Go-live: `docs/GO_LIVE.md`. |
 
 ## 15. Running the scaled stack locally
 

@@ -64,12 +64,11 @@ async function sendOtp(phone, role = 'CUSTOMER') {
 async function verifyOtp(phone, code, requestedRole = 'CUSTOMER', device = {}, io = null, extras = {}) {
   const role = appRole(requestedRole);
   const verified = await otpStore.verify(phone, code);
-  // Change-phone / ID OTPs must not log anyone in
-  if (
-    verified?.role === 'CHANGE_PHONE' ||
-    verified?.role === 'AADHAAR_VERIFY' ||
-    verified?.role === 'PAN_VERIFY'
-  ) {
+  // Login accepts only the matching app OTP. Missing purpose (legacy Redis miss) is rejected.
+  if (verified?.role !== 'CUSTOMER' && verified?.role !== 'DRIVER') {
+    throw err('Invalid or expired OTP', 400, 'INVALID_OTP');
+  }
+  if (verified.role !== role) {
     throw err('Invalid or expired OTP', 400, 'INVALID_OTP');
   }
 
@@ -126,11 +125,7 @@ async function verifyOtp(phone, code, requestedRole = 'CUSTOMER', device = {}, i
  */
 async function adminLogin(phone, code, { ip, userAgent } = {}) {
   const verified = await otpStore.verify(phone, code);
-  if (
-    verified?.role === 'CHANGE_PHONE' ||
-    verified?.role === 'AADHAAR_VERIFY' ||
-    verified?.role === 'PAN_VERIFY'
-  ) {
+  if (verified?.role !== 'ADMIN') {
     throw err('Invalid or expired OTP', 400, 'INVALID_OTP');
   }
 
@@ -283,7 +278,6 @@ async function sendAadhaarOtp(user, aadhaarRaw) {
   return {
     sent: true,
     expiresInMinutes: sent.expiresInMinutes,
-    ...(sent.otp ? { otp: sent.otp, hint: sent.hint } : {}),
   };
 }
 
@@ -498,19 +492,21 @@ async function loginWithGoogle(idToken, device = {}, io = null, extras = {}) {
   const profile = await verifyGoogleIdToken(idToken);
   const role = 'CUSTOMER';
 
-  let user =
-    (await prisma.user.findFirst({
-      where: { googleId: profile.googleId },
-      include: USER_INCLUDE,
-    })) ||
-    (await prisma.user.findFirst({
-      where: { email: profile.email },
-      include: USER_INCLUDE,
-    }));
+  let user = await prisma.user.findFirst({
+    where: { googleId: profile.googleId },
+    include: USER_INCLUDE,
+  });
 
   if (user && !user.isActive) throw err('This account has been suspended. Contact support.', 403);
 
   if (!user) {
+    const emailTaken = await prisma.user.findFirst({
+      where: { email: profile.email },
+      select: { id: true },
+    });
+    if (emailTaken) {
+      throw err('This Google email is already on another account. Sign in with your mobile number.', 409, 'EMAIL_IN_USE');
+    }
     user = await prisma.user.create({
       data: {
         googleId: profile.googleId,
@@ -524,7 +520,6 @@ async function loginWithGoogle(idToken, device = {}, io = null, extras = {}) {
     });
   } else {
     const patch = {};
-    if (!user.googleId) patch.googleId = profile.googleId;
     if (!user.email) patch.email = profile.email;
     if (!user.name && profile.name) patch.name = profile.name;
     if (Object.keys(patch).length) {

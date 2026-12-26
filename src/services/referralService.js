@@ -3,7 +3,9 @@ const config = require('../config');
 const walletService = require('./walletService');
 
 const REWARD = Number(config.referrals?.rewardAmount ?? 200);
-const SHARE_BASE = String(config.referrals?.shareBaseUrl || 'https://pathmitra.in/ref').replace(/\/$/, '');
+const SHARE_BASE = String(config.referrals?.shareBaseUrl || 'https://pathmitraindia.com/ref')
+  .replace(/^https:\/\/(?:www\.)?pathmitra\.in/i, 'https://pathmitraindia.com')
+  .replace(/\/$/, '');
 
 const err = (message, status = 400) => Object.assign(new Error(message), { status });
 
@@ -113,23 +115,31 @@ async function listFriends(userId, status = 'ALL') {
   };
 }
 
-async function earnings(userId) {
+async function earnings(userId, { limit = 50, offset = 0 } = {}) {
+  const take = Math.min(50, Math.max(1, Number(limit) || 50));
+  const skip = Math.max(0, Number(offset) || 0);
   const dash = await dashboard(userId);
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
   const isPartner = user?.role === 'DRIVER';
   const wallet = await walletService.ensureWallet(userId);
-  const txns = await prisma.walletTransaction.findMany({
-    where: { walletId: wallet.id, type: 'REFERRAL_CREDIT', amount: { gt: 0 } },
-    orderBy: { createdAt: 'desc' },
-    take: 50,
-  });
+  const where = { walletId: wallet.id, type: 'REFERRAL_CREDIT', amount: { gt: 0 } };
+  const [txns, totalCount] = await Promise.all([
+    prisma.walletTransaction.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take,
+      skip,
+    }),
+    prisma.walletTransaction.count({ where }),
+  ]);
 
-  // Map credit notes → friend name when possible
-  const completed = await prisma.referral.findMany({
-    where: { referrerId: userId, status: 'COMPLETED' },
-    include: { referee: { select: { name: true } } },
-    orderBy: { completedAt: 'desc' },
-  });
+  const txnIds = txns.map((t) => t.id);
+  const completed = txnIds.length
+    ? await prisma.referral.findMany({
+        where: { referrerId: userId, creditTxnId: { in: txnIds } },
+        include: { referee: { select: { name: true } } },
+      })
+    : [];
   const byTxn = Object.fromEntries(completed.filter((r) => r.creditTxnId).map((r) => [r.creditTxnId, r]));
 
   const transactions = txns.map((t) => {
@@ -158,6 +168,10 @@ async function earnings(userId) {
     kind: isPartner ? 'PARTNER' : 'PASSENGER',
     transactions,
     payouts,
+    limit: take,
+    offset: skip,
+    totalCount,
+    hasMore: skip + txns.length < totalCount,
   };
 }
 

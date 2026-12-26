@@ -231,6 +231,8 @@ model OtpCode {
   userId    String?
   phone     String
   code      String
+  /// CUSTOMER | DRIVER | ADMIN | CHANGE_PHONE | AADHAAR_VERIFY | PAN_VERIFY
+  purpose   String?
   expiresAt DateTime
   verified  Boolean  @default(false)
   createdAt DateTime @default(now())

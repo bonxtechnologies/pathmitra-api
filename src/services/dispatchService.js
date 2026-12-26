@@ -288,11 +288,13 @@ async function runDispatchBatch(io, opts = {}) {
       offeredDriverIds.add(a.driverId);
 
       if (io) {
-        io.to(`user:${a.userId}`).emit('ride:request', {
-          ...ride,
-          offerEtaMin: a.etaMin,
-          offerExpiresInSec: OFFER_TTL_SEC,
-        });
+        io.to(`user:${a.userId}`).emit(
+          'ride:request',
+          require('../lib/ridePresent').presentOffer(ride, {
+            offerEtaMin: a.etaMin,
+            offerExpiresInSec: OFFER_TTL_SEC,
+          })
+        );
         if (ride.customer?.userId) {
           io.to(`user:${ride.customer.userId}`).emit('ride:search', {
             rideId: ride.id,

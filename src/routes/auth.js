@@ -214,19 +214,11 @@ router.patch('/me', authenticate, async (req, res, next) => {
         dobValue = d;
       }
     }
-    // Google-only accounts may link a mobile once here (Change Phone covers later updates)
-    let phoneValue;
-    if (phone !== undefined && !req.user.phone) {
-      const nextPhone = normalizePhone(phone);
-      if (!nextPhone) return fail(res, 'Enter a valid 10-digit mobile number');
-      const taken = await prisma.user.findFirst({
-        where: { phone: nextPhone, NOT: { id: req.user.id } },
-        select: { id: true },
-      });
-      if (taken) return fail(res, 'This mobile number is already linked to another account', 409);
-      phoneValue = nextPhone;
+    // Phone changes always go through OTP (/me/phone/otp + /verify)
+    if (phone !== undefined && String(phone || '').trim() && normalizePhone(phone) !== req.user.phone) {
+      return fail(res, 'Verify the new mobile number with OTP', 400, 'PHONE_OTP_REQUIRED');
     }
-    // Google-linked email stays locked
+    // Email on the account is profile-only. Google sign-in matches googleId, never this field.
     const emailValue =
       email !== undefined && !(req.user.googleId && req.user.email) ? email : undefined;
     const user = await prisma.user.update({
@@ -234,7 +226,6 @@ router.patch('/me', authenticate, async (req, res, next) => {
       data: {
         ...(name !== undefined && { name }),
         ...(emailValue !== undefined && { email: emailValue }),
-        ...(phoneValue !== undefined && { phone: phoneValue }),
         ...(avatarUrl !== undefined && { avatarUrl }),
         ...(fcmToken !== undefined && { fcmToken }),
       },

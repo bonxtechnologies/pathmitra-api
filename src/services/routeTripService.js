@@ -1566,48 +1566,64 @@ async function stopSchedule(user, id) {
 
 // ---------- Partner views ----------
 
-async function partnerTrips(user, { scope = 'upcoming' } = {}) {
+function mapPartnerTrip(t) {
+  const { seats } = legUsage(t);
+  const open = t.bookings.filter((b) => OPEN_BOOKING.includes(b.status));
+  return {
+    id: t.id,
+    tripNumber: t.tripNumber,
+    status: t.status,
+    departAt: t.departAt,
+    seatsTotal: t.seatsTotal,
+    standingTotal: t.standingTotal || 0,
+    busiestLegSeats: seats.length ? Math.max(...seats) : 0,
+    bookings: open.filter((b) => b.kind === 'SEAT' && b.status !== 'WAITLIST').length,
+    parcels: open.filter((b) => b.kind === 'PARCEL').length,
+    waitlist: open.filter((b) => b.status === 'WAITLIST').length,
+    earningsHeld: round2(t.bookings.filter((b) => b.paymentStatus === 'HELD' && b.status !== 'WAITLIST').reduce((n, b) => n + b.fare * (1 - b.commissionPct / 100), 0)),
+    scheduleId: t.scheduleId,
+    delayMin: t.delayMin,
+    vehicle: {
+      model: t.vehicle.model,
+      plateNumber: t.vehicle.plateNumber,
+      category: t.vehicle.category?.name,
+      categorySlug: t.vehicle.category?.slug || null,
+    },
+    stops: t.stops.map((x) => publicStop(x, t.delayMin)),
+  };
+}
+
+async function partnerTrips(user, { scope = 'upcoming', limit, skip, from, to } = {}) {
   const driverId = user.driver?.id || '';
-  const upcoming = scope !== 'past';
+  const upcoming = String(scope || 'upcoming') !== 'past';
+  const paged = limit != null && String(limit) !== '';
+  const take = paged ? Math.min(Math.max(Number(limit) || 20, 1), 50) : 60;
+  const offset = Math.max(Number(skip) || 0, 0);
+  const departAt = {};
+  const fromDate = from ? new Date(from) : null;
+  const toDate = to ? new Date(to) : null;
+  if (fromDate && !Number.isNaN(fromDate.getTime())) departAt.gte = fromDate;
+  if (toDate && !Number.isNaN(toDate.getTime())) departAt.lte = toDate;
   const trips = await prisma.routeTrip.findMany({
-    where: upcoming
-      ? { driverId, status: { in: ['SCHEDULED', 'RUNNING'] } }
-      : { driverId, status: { in: ['COMPLETED', 'CANCELLED'] } },
-    orderBy: { departAt: upcoming ? 'asc' : 'desc' },
-    take: 60,
+    where: {
+      driverId,
+      status: { in: upcoming ? ['SCHEDULED', 'RUNNING'] : ['COMPLETED', 'CANCELLED'] },
+      ...(Object.keys(departAt).length ? { departAt } : {}),
+    },
+    orderBy: [{ departAt: upcoming ? 'asc' : 'desc' }, { id: upcoming ? 'asc' : 'desc' }],
+    skip: offset,
+    take: paged ? take + 1 : take,
     include: { stops: { orderBy: { seq: 'asc' } }, bookings: true, vehicle: { include: { category: true } } },
   });
-  const schedules = upcoming
+  const hasMore = paged && trips.length > take;
+  const page = hasMore ? trips.slice(0, take) : trips;
+  const schedules = upcoming && offset === 0
     ? await prisma.routeSchedule.findMany({ where: { driverId, isActive: true }, orderBy: { createdAt: 'desc' } })
     : [];
   return {
-    trips: trips.map((t) => {
-      const { seats } = legUsage(t);
-      const open = t.bookings.filter((b) => OPEN_BOOKING.includes(b.status));
-      return {
-        id: t.id,
-        tripNumber: t.tripNumber,
-        status: t.status,
-        departAt: t.departAt,
-        seatsTotal: t.seatsTotal,
-        standingTotal: t.standingTotal || 0,
-        busiestLegSeats: seats.length ? Math.max(...seats) : 0,
-        bookings: open.filter((b) => b.kind === 'SEAT' && b.status !== 'WAITLIST').length,
-        parcels: open.filter((b) => b.kind === 'PARCEL').length,
-        waitlist: open.filter((b) => b.status === 'WAITLIST').length,
-        earningsHeld: round2(t.bookings.filter((b) => b.paymentStatus === 'HELD' && b.status !== 'WAITLIST').reduce((n, b) => n + b.fare * (1 - b.commissionPct / 100), 0)),
-        scheduleId: t.scheduleId,
-        delayMin: t.delayMin,
-        vehicle: {
-          model: t.vehicle.model,
-          plateNumber: t.vehicle.plateNumber,
-          category: t.vehicle.category?.name,
-          categorySlug: t.vehicle.category?.slug || null,
-        },
-        stops: t.stops.map((x) => publicStop(x, t.delayMin)),
-      };
-    }),
+    trips: page.map(mapPartnerTrip),
     schedules,
+    hasMore,
   };
 }
 

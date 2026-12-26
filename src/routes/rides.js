@@ -13,6 +13,7 @@ const rideSelfieService = require('../services/rideSelfieService');
 const rideVoiceService = require('../services/rideVoiceService');
 const rideChatService = require('../services/rideChatService');
 const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
+const { presentRide, presentOffer, stripSecrets } = require('../lib/ridePresent');
 const availablePartnersService = require('../services/availablePartnersService');
 const rideReliabilityService = require('../services/rideReliabilityService');
 const settingsService = require('../services/settingsService');
@@ -21,35 +22,6 @@ const parcelTrackLinkService = require('../services/parcelTrackLinkService');
 const storage = require('../services/storageService');
 
 const router = express.Router();
-
-async function presentRide(ride, { hideStartPin = false, asReceiver = false } = {}) {
-  if (!ride) return ride;
-  const safety = await rideSelfieService.safetyCfg();
-  let gated = await rideSelfieService.withGate(ride, safety);
-  // Partner must ask the passenger for the OTP — never send startPin to the driver app
-  if ((hideStartPin || asReceiver) && gated && typeof gated === 'object') {
-    const { startPin, ...rest } = gated;
-    gated = rest;
-  } else if (gated && !gated.startPin) {
-    // Ensure passenger always sees a 4-digit pin (legacy rides without column / value)
-    gated = { ...gated, startPin: rideService.startPinOf(gated) };
-  }
-  // Partner + passenger: expose OTP-verified flag after arrive (parcel collect, car selfie)
-  if (
-    gated &&
-    !asReceiver &&
-    ['ARRIVED', 'DRIVER_ARRIVING'].includes(gated.status)
-  ) {
-    gated = {
-      ...gated,
-      pickupVerified: await rideService.isPickupVerified(gated.id),
-    };
-  }
-  if (asReceiver && gated) {
-    gated = parcelTrackService.presentCityForReceiver(gated);
-  }
-  return gated;
-}
 
 /** Passenger/partner may cancel until the trip is completed (fee rules apply after assign). */
 const CANCELLABLE = ['REQUESTED', 'SEARCHING', 'ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS'];
@@ -310,8 +282,11 @@ router.get('/mine', authenticate, async (req, res, next) => {
       orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
       take: Math.min(Number(req.query.limit) || 50, 200),
     });
-    const safety = await rideSelfieService.safetyCfg();
-    return success(res, rides.map((r) => rideSelfieService.withGate(r, safety)));
+    const hideStartPin = req.user.role !== 'CUSTOMER';
+    const presented = await Promise.all(
+      rides.map((r) => presentRide(r, { hideStartPin, asReceiver: false }))
+    );
+    return success(res, presented);
   } catch (e) {
     next(e);
   }
@@ -405,13 +380,13 @@ router.get('/:id', authenticate, async (req, res, next) => {
     if (!role && !canPreview) return fail(res, 'Forbidden', 403);
     if (!role) {
       // Offer preview: partners see the passenger's name only until they accept
-      return success(res, { ...ride, customer: { user: { name: ride.customer?.user?.name || null } } });
+      return success(res, presentOffer(ride));
     }
     // Selfie images are never returned — only gate flags (no download / view URLs)
     return success(
       res,
       await presentRide(ride, {
-        hideStartPin: role === 'driver' || role === 'receiver',
+        hideStartPin: role === 'driver' || role === 'receiver' || role === 'admin',
         asReceiver: role === 'receiver',
       })
     );
@@ -446,7 +421,7 @@ router.post('/:id/accept', authenticate, requireRoles('DRIVER'), async (req, res
     const forPassenger = await presentRide(assigned, { hideStartPin: false });
     const io = req.app.get('io');
     if (io) {
-      io.to(`ride:${assigned.id}`).emit('ride:updated', forPassenger);
+      io.to(`ride:${assigned.id}`).emit('ride:updated', forPartner);
       if (assigned.customer?.userId) {
         io.to(`user:${assigned.customer.userId}`).emit('ride:updated', forPassenger);
       }
@@ -543,7 +518,8 @@ router.post('/:id/boost', authenticate, requireRoles('CUSTOMER'), async (req, re
       });
     }
     const applied = Math.max(0, Math.round(Number(tipAmt) || 0));
-    return success(res, ride, applied > 0 ? 'Boost applied' : 'Boost cleared');
+    const presented = await presentRide(ride, { hideStartPin: req.user.role !== 'CUSTOMER' });
+    return success(res, presented, applied > 0 ? 'Boost applied' : 'Boost cleared');
   } catch (e) {
     next(e);
   }
@@ -583,9 +559,11 @@ router.post('/:id/selfie', authenticate, requireRoles('CUSTOMER', 'DRIVER'), asy
     const updated = await rideSelfieService.submit(req.user, req.params.id, req.body || {});
     const io = req.app.get('io');
     if (io) {
-      io.to(`ride:${updated.id}`).emit('ride:updated', updated);
-      if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', updated);
-      if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', updated);
+      const forPassenger = await presentRide(updated, { hideStartPin: false });
+      const forPartner = await presentRide(updated, { hideStartPin: true });
+      io.to(`ride:${updated.id}`).emit('ride:updated', forPartner);
+      if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', forPassenger);
+      if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', forPartner);
     }
     const who = req.user.role === 'DRIVER' ? 'Partner' : 'Passenger';
     return success(res, updated, `${who} safety selfie saved`);
@@ -676,13 +654,8 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
         const alreadyVerified = await rideService.isPickupVerified(ride.id);
         if (!alreadyVerified) {
           // City / multi-city: OTP starts non-car trips; car trips verify OTP first, then selfie
+          if (!ride.startPin) await rideService.ensureStartPin(ride);
           rideService.assertStartPin(ride, req.body.startPin || req.body.otp);
-          if (!ride.startPin) {
-            await prisma.ride.update({
-              where: { id: ride.id },
-              data: { startPin: rideService.startPinOf(ride) },
-            });
-          }
           if (selfieRequired) {
             await rideService.verifyPickupPin(ride, req.body.startPin || req.body.otp);
           }
@@ -732,7 +705,7 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
     if (io) {
       const forPassenger = await presentRide(updated, { hideStartPin: false });
       const forPartner = await presentRide(updated, { hideStartPin: true });
-      io.to(`ride:${updated.id}`).emit('ride:updated', forPassenger);
+      io.to(`ride:${updated.id}`).emit('ride:updated', forPartner);
       if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', forPassenger);
       if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', forPartner);
       // Parcel receiver (app) — same live updates for on-the-way map
@@ -788,7 +761,7 @@ router.post('/:id/verify-pickup', authenticate, requireRoles('DRIVER'), async (r
     if (io) {
       const forPassenger = await presentRide(ride, { hideStartPin: false });
       const passengerPayload = { ...forPassenger, pickupVerified: out.pickupVerified };
-      io.to(`ride:${ride.id}`).emit('ride:updated', passengerPayload);
+      io.to(`ride:${ride.id}`).emit('ride:updated', payload);
       if (ride.customer?.userId) io.to(`user:${ride.customer.userId}`).emit('ride:updated', passengerPayload);
       if (ride.driver?.userId) io.to(`user:${ride.driver.userId}`).emit('ride:updated', payload);
     }

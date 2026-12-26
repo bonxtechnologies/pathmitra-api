@@ -67,6 +67,8 @@ async function authenticate(req, res, next) {
       const device = await deviceSessionService.getActive(decoded.dsid);
       if (!device || device.userId !== user.id) return fail(res, 'Signed out on this device', 401);
       req.deviceSession = device;
+    } else {
+      return fail(res, 'Sign in again', 401);
     }
 
     req.user = user;

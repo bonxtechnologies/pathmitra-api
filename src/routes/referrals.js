@@ -35,7 +35,10 @@ router.get('/friends', async (req, res, next) => {
 /** My Earnings */
 router.get('/earnings', async (req, res, next) => {
   try {
-    const data = await referralService.earnings(req.user.id);
+    const data = await referralService.earnings(req.user.id, {
+      limit: req.query.limit,
+      offset: req.query.offset,
+    });
     return success(res, data);
   } catch (e) {
     next(e);

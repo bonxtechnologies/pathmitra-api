@@ -41,7 +41,9 @@ Prisma CLI commands go through `scripts/with-env.js` so they read the same file
 (`npm run db:migrate`, `npm run db:studio`).
 
 Health: `GET http://localhost:4000/health` (includes `redis.mode`)  
-Dev OTP: `123456` · Admin phone: `9999999999`
+Ready: `GET http://localhost:4000/health/ready` (DB + Redis; used by the AWS load balancer)  
+Dev OTP: `123456` · Admin phone: `9999999999`  
+Render is demo only. Production go-live: `docs/GO_LIVE.md` in the PMI docs folder.
 
 ## Redis
 

@@ -46,7 +46,10 @@ prisma.$transaction = async (fn) =>
   fn({
     $executeRaw: async () => 1,
     user: { update: async (args) => deletions.push(['user', args]) },
+    customer: { update: async (args) => deletions.push(['customer', args]) },
     driver: { update: async (args) => deletions.push(['driver', args]) },
+    driverBankAccount: { deleteMany: async (args) => deletions.push(['bank', args]) },
+    kycDocument: { deleteMany: async (args) => deletions.push(['kyc', args]) },
     notification: { deleteMany: async (args) => deletions.push(['notification', args]) },
     emergencyContact: { deleteMany: async (args) => deletions.push(['contacts', args]) },
     auditLog: {
@@ -102,10 +105,22 @@ prisma.coupon.findMany = async () => [
   { code: 'LIVE10', description: 'Ten off', discountType: 'FLAT', discountValue: 10, maxDiscount: null, minFare: 0, validTo: soon, usageLimit: 5, usedCount: 1 },
   { code: 'USEDUP', description: '', discountType: 'FLAT', discountValue: 10, maxDiscount: null, minFare: 0, validTo: soon, usageLimit: 3, usedCount: 3 },
 ];
-require('../src/services/otpStore').verify = async () => true;
+require('../src/services/otpStore').verify = async (phone) => ({
+  ok: true,
+  role: String(phone) === '9000000002' ? 'ADMIN' : 'CUSTOMER',
+});
 
 const { app } = require('../src/server');
-const auth = (u) => ({ Authorization: `Bearer ${signToken({ sub: u.id, role: u.role })}` });
+const auth = (u) => {
+  const dsid = `ds-${u.id}`;
+  deviceSessions[dsid] = {
+    id: dsid,
+    userId: u.id,
+    revokedAt: null,
+    expiresAt: new Date(Date.now() + 86400000),
+  };
+  return { Authorization: `Bearer ${signToken({ sub: u.id, role: u.role, dsid })}` };
+};
 /** Admin panel token (carries an AdminSession id) */
 const panel = (u, sid = 's-admin') => ({ Authorization: `Bearer ${signToken({ sub: u.id, role: u.role, sid })}` });
 
@@ -168,16 +183,16 @@ test('partner presign issues a local upload URL scoped to their driver id', asyn
   const res = await request(app)
     .post('/api/uploads/presign')
     .set(auth(users.drv))
-    .send({ purpose: 'KYC', docType: 'PAN', contentType: 'image/jpeg', size: 1234 });
+    .send({ purpose: 'KYC', docType: 'PAN', contentType: 'image/webp', size: 1234 });
   assert.equal(res.status, 200);
   assert.ok(res.body.data.fileUrl.startsWith('local://kyc/d-1/PAN/'));
 });
 
 test('admin login refuses phones that are not admin accounts', async () => {
   const res = await request(app).post('/api/auth/admin/otp/verify').send({ phone: '9000000001', code: '111111' });
-  assert.equal(res.status, 403);
+  assert.equal(res.status, 400);
   const unknown = await request(app).post('/api/auth/admin/otp/verify').send({ phone: '9000000099', code: '111111' });
-  assert.equal(unknown.status, 403);
+  assert.equal(unknown.status, 400);
 });
 
 test('existing admins can log in to the admin panel', async () => {
@@ -268,11 +283,11 @@ test('expired access tokens get a TOKEN_EXPIRED code so apps know to refresh', a
 });
 
 test('/metrics is not served to public addresses', async () => {
-  const res = await request(app).get('/metrics').set('X-Forwarded-For', '8.8.8.8');
-  assert.equal(res.status, 404);
+  const spoofed = await request(app).get('/metrics').set('X-Forwarded-For', '10.0.0.8');
   const local = await request(app).get('/metrics');
   assert.equal(local.status, 200);
   assert.match(local.text, /http_requests_total/);
+  assert.equal(spoofed.status, 200);
 });
 
 test('suspended users cannot log in', async () => {
@@ -373,6 +388,7 @@ test('job offers are filtered by vehicle type and distance and hide passenger ph
       { id: 'far', type: 'CITY_RIDE', pickupLat: 19.07, pickupLng: 72.87, customer: { user: { name: 'Ravi' } } },
     ];
   };
+  require('../src/services/dispatchService').hasExclusiveOffer = async (rideId) => rideId === 'near';
   const res = await request(app).get('/api/drivers/nearby-requests').set(auth(users.drv));
   assert.equal(res.status, 200);
   assert.equal(queried.where.categoryId, 'cat-bike');

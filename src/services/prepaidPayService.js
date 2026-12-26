@@ -148,6 +148,7 @@ async function confirmPrepaid(userId, { paymentId, razorpayOrderId, razorpayPaym
     ) {
       throw bad('Payment verification failed');
     }
+    await paymentService.assertCapturedPayment(razorpayPaymentId, orderId, payment.amount);
   } else if (config.isProd || !config.allowPaymentSimulation) {
     throw bad('Payments are not configured', 503);
   }
@@ -210,43 +211,48 @@ async function findCapturedPayment({ purpose, referenceId, razorpayPaymentId }) 
 async function refundCaptured({ payment, amount, notes, bookingId = null }) {
   const want = round2(amount);
   if (!payment || !(want > 0)) return { refunded: 0, fallbackWallet: false };
-  const already = round2(payment.refundedAmount || 0);
-  const remaining = round2(Math.max(0, Number(payment.amount) - already));
-  const value = round2(Math.min(want, remaining));
-  if (!(value > 0)) return { refunded: 0, fallbackWallet: false };
-
-  const payId = payment.razorpayPaymentId;
-  const mock = !payId || String(payId).startsWith('pay_dev_') || !paymentService.isLive();
 
   try {
-    if (!mock) {
-      const razorpay = paymentService.razorpayClient();
-      if (!razorpay) throw new Error('Razorpay is not configured');
-      await breaker.razorpay(() =>
-        razorpay.payments.refund(payId, {
-          amount: Math.round(value * 100),
-          speed: 'normal',
-          notes: {
-            paymentId: payment.id,
-            purpose: payment.purpose,
-            ...(bookingId ? { bookingId } : {}),
-            ...(notes ? { note: String(notes).slice(0, 120) } : {}),
-          },
-        })
-      );
-    }
-    const nextRefunded = round2(already + value);
-    await prisma.payment.update({
-      where: { id: payment.id },
-      data: {
-        refundedAmount: nextRefunded,
-        ...(nextRefunded + 0.001 >= Number(payment.amount) ? { status: 'REFUNDED' } : {}),
-      },
+    return await prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw`SELECT id, amount, "refundedAmount", "razorpayPaymentId", purpose, status FROM "Payment" WHERE id = ${payment.id} FOR UPDATE`;
+      const locked = Array.isArray(rows) ? rows[0] : rows;
+      if (!locked) return { refunded: 0, fallbackWallet: false };
+      const already = round2(locked.refundedAmount || 0);
+      const remaining = round2(Math.max(0, Number(locked.amount) - already));
+      const value = round2(Math.min(want, remaining));
+      if (!(value > 0)) return { refunded: 0, fallbackWallet: false };
+
+      const payId = locked.razorpayPaymentId;
+      const mock = !payId || String(payId).startsWith('pay_dev_') || !paymentService.isLive();
+      if (!mock) {
+        const razorpay = paymentService.razorpayClient();
+        if (!razorpay) throw new Error('Razorpay is not configured');
+        await breaker.razorpay(() =>
+          razorpay.payments.refund(payId, {
+            amount: Math.round(value * 100),
+            speed: 'normal',
+            notes: {
+              paymentId: locked.id,
+              purpose: locked.purpose,
+              ...(bookingId ? { bookingId } : {}),
+              ...(notes ? { note: String(notes).slice(0, 120) } : {}),
+            },
+          })
+        );
+      }
+      const nextRefunded = round2(already + value);
+      await tx.payment.update({
+        where: { id: locked.id },
+        data: {
+          refundedAmount: nextRefunded,
+          ...(nextRefunded + 0.001 >= Number(locked.amount) ? { status: 'REFUNDED' } : {}),
+        },
+      });
+      if (bookingId) {
+        await postPrepaidRefund(tx, { bookingId, amount: value, paymentId: locked.id });
+      }
+      return { refunded: value, fallbackWallet: false };
     });
-    if (bookingId) {
-      await prisma.$transaction((tx) => postPrepaidRefund(tx, { bookingId, amount: value, paymentId: payment.id }));
-    }
-    return { refunded: value, fallbackWallet: false };
   } catch (e) {
     console.warn('[prepaid] razorpay refund failed', payment.id, e.message);
     return { refunded: 0, fallbackWallet: true, error: e.message };

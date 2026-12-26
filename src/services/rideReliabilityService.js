@@ -227,11 +227,14 @@ async function cancelWithFault(rideId, {
   }
 
   if (io && updated) {
-    io.to(`ride:${updated.id}`).emit('ride:updated', updated);
-    if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', updated);
-    if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', updated);
+    const { presentRide, stripSecrets } = require('../lib/ridePresent');
+    const forPassenger = await presentRide(updated, { hideStartPin: false });
+    const forPartner = stripSecrets(updated);
+    io.to(`ride:${updated.id}`).emit('ride:updated', forPartner);
+    if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', forPassenger);
+    if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', forPartner);
     if (offerHolderUserId && offerHolderUserId !== updated.driver?.userId) {
-      io.to(`user:${offerHolderUserId}`).emit('ride:updated', updated);
+      io.to(`user:${offerHolderUserId}`).emit('ride:updated', forPartner);
     }
     // Any online partner who saw the open ride:available broadcast must drop it too
     if (wasSearching) {

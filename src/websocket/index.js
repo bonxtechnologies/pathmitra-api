@@ -15,7 +15,12 @@ const permissions = require('../lib/permissions');
 async function setupWebsocket(httpServer, app) {
   const io = new Server(httpServer, {
     cors: {
-      origin: config.corsOrigins.includes('*') ? true : config.corsOrigins,
+      origin: (() => {
+        if (!config.corsOrigins.includes('*')) return config.corsOrigins;
+        const local = /localhost|127\.0\.0\.1/.test(config.publicApiUrl || '');
+        if (local && !config.isProd) return true;
+        return config.corsAllowlist;
+      })(),
       methods: ['GET', 'POST'],
     },
     pingInterval: 25000,
@@ -45,7 +50,7 @@ async function setupWebsocket(httpServer, app) {
 
   io.use(async (socket, next) => {
     try {
-      const token = socket.handshake.auth?.token || socket.handshake.query?.token;
+      const token = socket.handshake.auth?.token;
       if (!token) return next(new Error('Unauthorized'));
       if (await cacheService.isTokenBlocked(token)) return next(new Error('Unauthorized'));
       const decoded = verifyToken(token);
@@ -57,11 +62,14 @@ async function setupWebsocket(httpServer, app) {
       socket.adminPerms = [];
       if (decoded.sid) {
         const session = await authCache.getSession(decoded.sid);
-        if (session && !session.revokedAt && session.userId === user.id) socket.adminPerms = permissions.permissionsOf(user);
+        if (!session || session.revokedAt || session.userId !== user.id) return next(new Error('Unauthorized'));
+        socket.adminPerms = permissions.permissionsOf(user);
       } else if (decoded.dsid) {
         const device = await deviceSessionService.getActive(decoded.dsid);
         if (!device || device.userId !== user.id) return next(new Error('Unauthorized'));
         socket.deviceSessionId = device.id;
+      } else {
+        return next(new Error('Unauthorized'));
       }
       next();
     } catch {
@@ -91,7 +99,9 @@ async function setupWebsocket(httpServer, app) {
         if (!allowed) return;
         socket.join(`ride:${rideId}`);
         // Snapshot so late subscribers (passenger opened ActiveRide after auto-dispatch) catch ASSIGNED
-        socket.emit('ride:updated', ride);
+        const { presentRide } = require('../lib/ridePresent');
+        const hideStartPin = socket.userId !== customerUserId;
+        socket.emit('ride:updated', await presentRide(ride, { hideStartPin }));
         const last = await locationStore.getRideLocation(rideId);
         if (last) {
           socket.emit('ride:location', {
@@ -140,7 +150,7 @@ async function setupWebsocket(httpServer, app) {
         }, io);
         reply({ ok: true, message: msg });
       } catch (e) {
-        reply({ ok: false, message: e.message || 'Send failed' });
+        reply({ ok: false, message: 'Send failed' });
       }
     });
 

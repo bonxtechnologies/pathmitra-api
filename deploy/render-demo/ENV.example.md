@@ -1,5 +1,7 @@
 # Render free web service — DEV / client-demo only (NODE_ENV=development)
-# Not for production APKs or AWS. Clients use .env.dev + eas "preview" (APP_ENV=dev).
+# Not for production APKs, store launch, or AWS. Clients use .env.dev + eas "preview" (APP_ENV=dev).
+# Production go-live is AWS: see docs/GO_LIVE.md and docs/DEPLOYMENT.md.
+# This host is a single process (APP_ROLE=all). It is not the scale plan.
 
 Do not set NODE_ENV=production on this demo: validateEnv blocks OTP_DEV_MODE, SMS console, CORS *, and missing S3.
 
@@ -26,7 +28,10 @@ JWT_EXPIRES_IN=7d
 CORS_ORIGINS=*
 OTP_EXPIRY_MINUTES=10
 OTP_DEV_MODE=true
-SMS_PROVIDER=console
+# Demo SMS: set SMS_PROVIDER=brevo and BREVO_API_KEY. Console only logs the code on the server.
+SMS_PROVIDER=brevo
+BREVO_API_KEY=
+BREVO_SMS_SENDER=PTHMTR
 # Optional. Blank = mock Aadhaar OTP (123456) and mock PAN verify. Set a Surepass token for live UIDAI / PAN checks.
 SUREPASS_API_TOKEN=
 ADMIN_BOOTSTRAP_PHONES=9999999999

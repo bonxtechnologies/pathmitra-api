@@ -16,7 +16,7 @@ function validateEnv() {
       errors.push('JWT_SECRET must be a random string of 32+ characters');
     }
     if (config.otp.devMode) errors.push('OTP_DEV_MODE must be false in production');
-    if (config.sms.provider === 'console') errors.push('SMS_PROVIDER must be sns or msg91 in production');
+    if (config.sms.provider === 'console') errors.push('SMS_PROVIDER must be sns, msg91, or brevo in production');
     if (!config.redisUrl) errors.push('REDIS_URL is required in production (multi-instance sockets, dispatch lock, OTP)');
     if (config.corsOrigins.includes('*')) errors.push('CORS_ORIGINS must list the admin/web domains, not *');
     if (!config.aws.s3Bucket) errors.push('AWS_S3_BUCKET is required for KYC uploads');
@@ -31,6 +31,9 @@ function validateEnv() {
     if (!config.googleMapsApiKey) warnings.push('GOOGLE_MAPS_API_KEY missing — places search uses fallback');
     if (config.sms.provider === 'msg91' && (!config.sms.msg91AuthKey || !config.sms.msg91TemplateId)) {
       errors.push('MSG91_AUTH_KEY and MSG91_TEMPLATE_ID are required when SMS_PROVIDER=msg91');
+    }
+    if (config.sms.provider === 'brevo' && !config.sms.brevoApiKey) {
+      errors.push('BREVO_API_KEY is required when SMS_PROVIDER=brevo');
     }
     if (!config.metricsToken) warnings.push('METRICS_TOKEN not set — /metrics answers private IPs only');
     if (toSeconds(config.auth.accessTtl, 0) > 3600) {

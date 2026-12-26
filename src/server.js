@@ -52,12 +52,13 @@ app.use(tracing.tagRequest);
 
 const PRIVATE_IP = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|::ffff:(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\.)/;
 
-/** Prometheus scrape: METRICS_TOKEN bearer, or (without a token) only from inside the private network */
+/** Prometheus scrape: METRICS_TOKEN bearer, or (without a token) only from a private socket address */
 app.get('/metrics', async (req, res) => {
   const header = req.headers.authorization || '';
+  const remote = String(req.socket?.remoteAddress || '');
   const allowed = config.metricsToken
     ? header === `Bearer ${config.metricsToken}`
-    : PRIVATE_IP.test(req.ip || '');
+    : PRIVATE_IP.test(remote);
   if (!allowed) return res.status(404).end();
   const io = app.get('io');
   const background = runsBackground();
@@ -79,7 +80,13 @@ app.get('/metrics', async (req, res) => {
   );
 });
 app.use(helmet());
-app.use(cors({ origin: config.corsOrigins.includes('*') ? true : config.corsOrigins, credentials: false }));
+function corsOrigin() {
+  if (!config.corsOrigins.includes('*')) return config.corsOrigins;
+  const local = /localhost|127\.0\.0\.1/.test(config.publicApiUrl || '');
+  if (local && !config.isProd) return true;
+  return config.corsAllowlist;
+}
+app.use(cors({ origin: corsOrigin(), credentials: false }));
 
 /** HTTP /api is only for api|all. Realtime and worker keep health/metrics + sockets/jobs. */
 const servesHttpApi = () => config.role === 'all' || config.role === 'api';
@@ -94,6 +101,7 @@ if (servesHttpApi()) {
 
 app.use(express.json({ limit: '2mb' }));
 morgan.token('rid', (req) => req.id);
+morgan.token('url', (req) => String(req.originalUrl || req.url || '').replace(/([?&]token=)[^&]*/gi, '$1redacted'));
 app.use(
   morgan(config.isProd ? ':remote-addr :method :url :status :res[content-length] - :response-time ms rid=:rid' : 'dev', {
     skip: (req) => req.path === '/health',
@@ -105,32 +113,29 @@ app.get('/health', (req, res) => {
   const redis = require('./config/redis');
   const locationStore = require('./services/locationStore');
   const firebase = require('./config/firebase');
+  const details = PRIVATE_IP.test(String(req.socket?.remoteAddress || ''));
   res.json({
     success: true,
     service: 'pathmitra-api',
-    brand: 'Path Mitra India',
-    env: config.env,
-    role: config.role,
-    version: process.env.APP_VERSION || null,
     time: new Date().toISOString(),
-    pid: process.pid,
-    uptimeSec: Math.round(process.uptime()),
-    redis: redis.stats(),
-    cache: redisCache.stats(),
-    breakers: require('./lib/breaker').stats(),
-    locationStore: locationStore.stats(),
-    push: {
-      enabled: config.push.enabled,
-      firebase: firebase.isReady(),
-    },
-    dispatchIntervalMs: config.dispatchIntervalMs,
-    driverPresenceMs: config.driverPresenceMs,
-    scale: {
-      redisRequiredForMultiInstance: true,
-      dispatchLocks: 'pm:lock:dispatch:<zone> (one loop per city-sized zone)',
-      atomicRideAssign: true,
-      idempotentWalletSettle: true,
-    },
+    ...(details
+      ? {
+          brand: 'Path Mitra India',
+          env: config.env,
+          role: config.role,
+          version: process.env.APP_VERSION || null,
+          pid: process.pid,
+          uptimeSec: Math.round(process.uptime()),
+          redis: redis.stats(),
+          cache: redisCache.stats(),
+          breakers: require('./lib/breaker').stats(),
+          locationStore: locationStore.stats(),
+          push: {
+            enabled: config.push.enabled,
+            firebase: firebase.isReady(),
+          },
+        }
+      : {}),
   });
 });
 
@@ -146,6 +151,10 @@ app.get('/health/ready', async (req, res) => {
     /* reported below */
   }
   const ok = checks.db && checks.redis && !shuttingDown;
+  const details = PRIVATE_IP.test(String(req.socket?.remoteAddress || ''));
+  if (!details) {
+    return res.status(ok ? 200 : 503).json({ success: ok });
+  }
   const queues = await queue.depth().catch(() => ({}));
   res.status(ok ? 200 : 503).json({ success: ok, role: config.role, checks, queues, shuttingDown });
 });

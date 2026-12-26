@@ -200,7 +200,13 @@ router.post('/quote', partner, wrap(async (req, res) => {
 }));
 
 router.get('/mine', partner, wrap(async (req, res) => {
-  success(res, await routeTripService.partnerTrips(req.user, { scope: req.query.scope }));
+  success(res, await routeTripService.partnerTrips(req.user, {
+    scope: req.query.scope,
+    limit: req.query.limit,
+    skip: req.query.skip,
+    from: req.query.from,
+    to: req.query.to,
+  }));
 }));
 
 /** Whole-vehicle / charter bookings for Requests list (not offer popup) */

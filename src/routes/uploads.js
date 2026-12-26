@@ -44,7 +44,9 @@ router.post('/view-url', authenticate, async (req, res, next) => {
     const { fileUrl, purpose = 'KYC' } = req.body || {};
     const isAdmin = req.can('kyc.documents');
     const ownerId = ownerFor(req.user, purpose);
-    if (!isAdmin && !storage.isOwnedReference(fileUrl, { purpose, ownerId })) {
+    if (isAdmin) {
+      if (!storage.isAdminViewableReference(fileUrl)) return fail(res, 'Forbidden', 403);
+    } else if (!storage.isOwnedReference(fileUrl, { purpose, ownerId })) {
       return fail(res, 'Forbidden', 403);
     }
     return success(res, { url: await storage.signViewUrl(fileUrl), expiresIn: config.aws.viewUrlTtlSec });

@@ -35,8 +35,11 @@ function redisRateLimit({
       }
       return next();
     } catch (e) {
-      // Fail open if Redis path errors unexpectedly
-      return next();
+      return res.status(503).json({
+        success: false,
+        message: 'Too many requests. Please slow down.',
+        code: 'RATE_LIMITED',
+      });
     }
   };
 }

@@ -37,6 +37,12 @@ async function saveAndSend(phone, role = 'CUSTOMER') {
     createdAt: new Date().toISOString(),
   };
 
+  if (config.redisUrl && !redis.commandsHealthy()) {
+    const err = new Error('Could not send OTP right now. Please try again.');
+    err.status = 503;
+    throw err;
+  }
+
   await redis.setJson(`otp:${phone}`, payload, OTP_TTL_SEC());
   // A fresh code gets fresh attempts (sends are already capped above)
   await redis.del(`otp:attempts:${phone}`);
@@ -48,6 +54,7 @@ async function saveAndSend(phone, role = 'CUSTOMER') {
       data: {
         phone,
         code: payload.codeHash,
+        purpose: role || 'CUSTOMER',
         expiresAt: new Date(Date.now() + OTP_TTL_SEC() * 1000),
       },
     });
@@ -59,6 +66,10 @@ async function saveAndSend(phone, role = 'CUSTOMER') {
     const err = new Error('Could not send OTP right now. Please try again.');
     err.status = 503;
     throw err;
+  }
+
+  if (config.otp.devMode) {
+    console.info(`[otp] ${role || 'CUSTOMER'} code for ${phone}: ${code}`);
   }
 
   if (!isTestPhone) {
@@ -79,11 +90,16 @@ async function saveAndSend(phone, role = 'CUSTOMER') {
   return {
     phone,
     expiresInMinutes: config.otp.expiryMinutes,
-    ...(config.otp.devMode ? { otp: code, hint: 'OTP_DEV_MODE enabled · stored in Redis' } : {}),
+    // OTP is never returned over HTTP. Local OTP_DEV_MODE still logs to the server console.
   };
 }
 
 async function verify(phone, code) {
+  if (config.redisUrl && !redis.commandsHealthy()) {
+    const err = new Error('Could not verify OTP right now. Please try again.');
+    err.status = 503;
+    throw err;
+  }
   const attemptsKey = `otp:attempts:${phone}`;
   const attempts = await redis.incr(attemptsKey, OTP_TTL_SEC());
   if (attempts > VERIFY_MAX_ATTEMPTS) {
@@ -94,7 +110,7 @@ async function verify(phone, code) {
 
   // Latest code for this number. Redis is preferred; the hashed DB row covers a Redis miss.
   const stored = await loadStoredOtp(phone);
-  if (!stored?.codeHash || !safeEqual(stored.codeHash, hashCode(phone, code))) {
+  if (!stored?.codeHash || !stored.role || !safeEqual(stored.codeHash, hashCode(phone, code))) {
     throw require('../lib/i18n').appError('INVALID_OTP', 400);
   }
 
@@ -139,9 +155,9 @@ async function loadStoredOtp(phone) {
     const row = await prisma.otpCode.findFirst({
       where: { phone: String(phone), verified: false, expiresAt: { gt: new Date() } },
       orderBy: { createdAt: 'desc' },
-      select: { code: true },
+      select: { code: true, purpose: true },
     });
-    if (row?.code) return { codeHash: row.code, role: stored?.role || null };
+    if (row?.code && row.purpose) return { codeHash: row.code, role: row.purpose };
   } catch (e) {
     console.warn('[otpStore] db fallback skipped:', e.message);
   }

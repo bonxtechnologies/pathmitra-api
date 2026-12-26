@@ -20,22 +20,31 @@ function generateStartPin() {
   return String(1000 + Math.floor(Math.random() * 9000));
 }
 
-/** Same fallback as passenger PartnerOnWaySheet when startPin was never stored */
-function startPinOf(ride) {
+function storedStartPin(ride) {
   const raw = ride?.startPin;
-  if (raw != null && String(raw).trim()) {
-    return String(raw).replace(/\D/g, '').padStart(4, '0').slice(-4);
-  }
-  let h = 0;
-  const seed = String(ride?.id || ride?.rideNumber || 'PM');
-  for (let i = 0; i < seed.length; i += 1) h = (h * 31 + seed.charCodeAt(i)) % 10000;
-  return String(1000 + (h % 9000));
+  if (raw == null || !String(raw).trim()) return null;
+  return String(raw).replace(/\D/g, '').padStart(4, '0').slice(-4);
+}
+
+/** Persist a random PIN when a legacy ride has none. Never derive it from the ride id. */
+async function ensureStartPin(ride) {
+  const existing = storedStartPin(ride);
+  if (existing) return existing;
+  if (!ride?.id) return generateStartPin();
+  const pin = generateStartPin();
+  await prisma.ride.update({ where: { id: ride.id }, data: { startPin: pin } });
+  ride.startPin = pin;
+  return pin;
+}
+
+function startPinOf(ride) {
+  return storedStartPin(ride);
 }
 
 function assertStartPin(ride, submitted) {
   const got = String(submitted || '').replace(/\D/g, '');
-  const want = startPinOf(ride);
-  if (got.length !== 4 || got !== want) {
+  const want = storedStartPin(ride);
+  if (!want || got.length !== 4 || got !== want) {
     const { appError } = require('../lib/i18n');
     throw appError(
       'PICKUP_OTP_INVALID',
@@ -63,13 +72,8 @@ async function verifyPickupPin(ride, submitted) {
     const { appError } = require('../lib/i18n');
     throw appError('VERIFY_AFTER_ARRIVE', 409, null, 'Verify OTP after you arrive at pickup');
   }
+  if (!storedStartPin(ride)) await ensureStartPin(ride);
   assertStartPin(ride, submitted);
-  if (!ride.startPin) {
-    await prisma.ride.update({
-      where: { id: ride.id },
-      data: { startPin: startPinOf(ride) },
-    });
-  }
   const redis = require('../config/redis');
   await redis.set(pickupVerifiedKey(ride.id), '1', PICKUP_VERIFY_TTL_SEC);
   return { verified: true, pickupVerified: true };
@@ -915,6 +919,7 @@ module.exports = {
   dispatchZoneOf,
   generateStartPin,
   startPinOf,
+  ensureStartPin,
   assertStartPin,
   assertParcelPaidToStart,
   verifyPickupPin,

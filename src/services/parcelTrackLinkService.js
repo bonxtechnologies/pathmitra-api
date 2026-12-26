@@ -16,7 +16,9 @@ const ACTIVE_CITY = new Set(['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGR
 const ACTIVE_BOOK = new Set(['CONFIRMED', 'BOARDED']);
 
 function shareBase() {
-  return String(config.parcelTrack?.shareBaseUrl || 'https://pathmitra.in/p').replace(/\/$/, '');
+  return String(config.parcelTrack?.shareBaseUrl || 'https://pathmitraindia.com/p')
+    .replace(/^https:\/\/(?:www\.)?pathmitra\.in/i, 'https://pathmitraindia.com')
+    .replace(/\/$/, '');
 }
 
 function hashToken(token) {

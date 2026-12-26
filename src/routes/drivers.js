@@ -651,7 +651,7 @@ router.get('/nearby-requests', authenticate, requireRoles('DRIVER'), async (req,
         ? Number(haversineKm(lat, lng, r.pickupLat, r.pickupLng).toFixed(1))
         : null;
       // Do not drop exclusive offers on radius — dispatch already matched by ETA
-      offers.push({ ...r, pickupDistanceKm });
+      offers.push(require('../lib/ridePresent').presentOffer(r, { pickupDistanceKm }));
       if (offers.length >= 10) break;
     }
     return success(res, offers);

@@ -157,6 +157,17 @@ function isOwnedReference(fileUrl, { purpose, ownerId }) {
   return false;
 }
 
+/** Admin document viewer may sign only known private prefixes in our bucket. */
+function isAdminViewableReference(fileUrl) {
+  const s = String(fileUrl || '');
+  let key = '';
+  if (s.startsWith('local://')) key = s.slice('local://'.length);
+  else if (s.startsWith(`s3://${config.aws.s3Bucket}/`)) key = s.slice(`s3://${config.aws.s3Bucket}/`.length);
+  else return false;
+  if (!key || key.includes('..')) return false;
+  return /^(kyc|vehicle|avatar|notify_image)\//.test(key);
+}
+
 async function signViewUrl(fileUrl) {
   const s = String(fileUrl || '');
   // Ride selfies / voice clips must never get a shareable signed URL — use authenticated stream only
@@ -340,6 +351,7 @@ module.exports = {
   NOTIFY_IMAGE_MAX_BYTES,
   createUpload,
   isOwnedReference,
+  isAdminViewableReference,
   signViewUrl,
   withPhotoUrl,
   openReadStream,
