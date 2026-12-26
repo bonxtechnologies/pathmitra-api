@@ -58,12 +58,18 @@ function clientIsPrivate(req) {
   return PRIVATE_IP.test(ip) || PRIVATE_IP.test(`::ffff:${ip}`);
 }
 
-/** Prometheus scrape: METRICS_TOKEN bearer, or (without a token) only from a private client */
+/** Internals stay off any publicly hosted API, even when the proxy hop looks private. */
+function exposeInternalSurface(req) {
+  const localHost = /localhost|127\.0\.0\.1/.test(config.publicApiUrl || '');
+  return localHost && clientIsPrivate(req);
+}
+
+/** Prometheus scrape: METRICS_TOKEN bearer, or (without a token) only on a local private client */
 app.get('/metrics', async (req, res) => {
   const header = req.headers.authorization || '';
   const allowed = config.metricsToken
     ? header === `Bearer ${config.metricsToken}`
-    : clientIsPrivate(req);
+    : exposeInternalSurface(req);
   if (!allowed) return res.status(404).end();
   const io = app.get('io');
   const background = runsBackground();
@@ -118,7 +124,7 @@ app.get('/health', (req, res) => {
   const redis = require('./config/redis');
   const locationStore = require('./services/locationStore');
   const firebase = require('./config/firebase');
-  const details = clientIsPrivate(req);
+  const details = exposeInternalSurface(req);
   res.json({
     success: true,
     service: 'pathmitra-api',
@@ -156,7 +162,7 @@ app.get('/health/ready', async (req, res) => {
     /* reported below */
   }
   const ok = checks.db && checks.redis && !shuttingDown;
-  const details = clientIsPrivate(req);
+  const details = exposeInternalSurface(req);
   if (!details) {
     return res.status(ok ? 200 : 503).json({ success: ok });
   }
