@@ -2,8 +2,8 @@ const config = require('../config');
 const { fail } = require('../utils/response');
 const { t, hasKey, localeFromReq } = require('../lib/i18n');
 
-const PRISMA_STATUS = { P2002: 409, P2025: 404, P2003: 400 };
-const PRISMA_CODE = { P2002: 'ALREADY_EXISTS', P2025: 'NOT_FOUND', P2003: 'VALIDATION' };
+const PRISMA_STATUS = { P2002: 409, P2025: 404, P2003: 400, P2028: 503 };
+const PRISMA_CODE = { P2002: 'ALREADY_EXISTS', P2025: 'NOT_FOUND', P2003: 'VALIDATION', P2028: 'TIMEOUT' };
 
 function isAppCode(code) {
   return typeof code === 'string' && code.length > 0 && !/^P\d{4}$/.test(code) && code !== 'TOKEN_EXPIRED';

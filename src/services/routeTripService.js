@@ -27,6 +27,8 @@ const bad = (message, status = 400, code = null, vars = null) => {
   return Object.assign(new Error(message), { status });
 };
 const IST_MIN = 330;
+/** Live DB round-trips are slow; Prisma’s 5s interactive timeout aborts cancel/refund. */
+const ROUTE_TX = { maxWait: 10000, timeout: 20000 };
 const SEAT_USING = ['CONFIRMED', 'BOARDED'];
 const OPEN_BOOKING = ['PENDING_PAYMENT', 'CONFIRMED', 'WAITLIST', 'BOARDED'];
 /** Live / go-live soft publish (partner starts within ~1h window). */
@@ -2453,7 +2455,7 @@ async function cancelBooking(user, id, { reason } = {}) {
     }
     const promoted = booking.status === 'CONFIRMED' ? await promoteWaitlistTx(tx, trip.id) : [];
     return { r, trip, booking, promoted };
-  });
+  }, ROUTE_TX);
   if (out.r.refund > 0) {
     await flushPrepaidRefunds([{ booking: out.booking, amount: out.r.refund, note: `Refund · ${out.trip.tripNumber} · ${out.booking.code}` }]);
   }
@@ -2561,7 +2563,7 @@ async function passengerReportPartnerNoShow(user, id, { lat, lng } = {}) {
     }
     const promoted = await promoteWaitlistTx(tx, locked.id);
     return { booking, trip: locked, promoted };
-  });
+  }, ROUTE_TX);
 
   if (refundAmt > 0) {
     await flushPrepaidRefunds([
