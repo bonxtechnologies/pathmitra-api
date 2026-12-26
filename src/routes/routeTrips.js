@@ -170,6 +170,12 @@ router.post('/bookings/:id/cancel', passenger, wrap(async (req, res) => {
   success(res, out, out.refund ? `Cancelled. ₹${out.refund} refunded to your original payment method.` : 'Cancelled');
 }));
 
+router.post('/bookings/:id/no-show/partner', passenger, wrap(async (req, res) => {
+  const { lat, lng } = req.body || {};
+  const out = await routeTripService.passengerReportPartnerNoShow(req.user, req.params.id, { lat, lng });
+  success(res, out, 'Partner marked no-show');
+}));
+
 /** Partner cancels one passenger booking on their trip */
 router.post('/bookings/:id/partner-cancel', partner, wrap(async (req, res) => {
   const out = await routeTripService.partnerCancelBooking(req.user, req.params.id, req.body || {});

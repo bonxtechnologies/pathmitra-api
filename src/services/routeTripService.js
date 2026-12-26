@@ -22,8 +22,8 @@ const { fareFor, isOutstation } = require('../lib/fares');
 const routeService = require('./routeService');
 const { appError } = require('../lib/i18n');
 
-const bad = (message, status = 400, code = null) => {
-  if (code) return appError(code, status, null, message);
+const bad = (message, status = 400, code = null, vars = null) => {
+  if (code) return appError(code, status, vars, message);
   return Object.assign(new Error(message), { status });
 };
 const IST_MIN = 330;
@@ -2467,6 +2467,122 @@ async function cancelBooking(user, id, { reason } = {}) {
   return { refund: out.r.refund, label: out.r.label };
 }
 
+/**
+ * Passenger: partner never reached the agreed stop.
+ * Full refund, booking cancelled. Same wait + GPS rules as city-ride partner no-show.
+ */
+async function passengerReportPartnerNoShow(user, id, { lat, lng } = {}) {
+  const customerId = user?.customer?.id;
+  if (!customerId) throw bad('Booking not found', 404, 'NOT_FOUND');
+  const mine = await prisma.routeBooking.findFirst({ where: { id, customerId } });
+  if (!mine) throw bad('Booking not found', 404, 'NOT_FOUND');
+  if (mine.status !== 'CONFIRMED') {
+    throw bad('Partner no-show is only before they arrive at the stop', 409, 'PARTNER_NO_SHOW_TOO_LATE');
+  }
+
+  const plat = Number(lat);
+  const plng = Number(lng);
+  if (!Number.isFinite(plat) || !Number.isFinite(plng)) {
+    throw bad('Share your location at the agreed stop', 400, 'PARTNER_NO_SHOW_LOCATION');
+  }
+
+  const ridesCfg = await settingsService.get('rides');
+  const trip = await prisma.routeTrip.findUnique({
+    where: { id: mine.tripId },
+    include: { stops: { orderBy: { seq: 'asc' } }, driver: true },
+  });
+  const stop = trip?.stops?.find((s) => s.seq === mine.fromSeq) || trip?.stops?.[mine.fromSeq];
+  if (!trip || !stop) throw bad('Booking not found', 404, 'NOT_FOUND');
+  if (!['SCHEDULED', 'RUNNING'].includes(trip.status)) {
+    throw bad('Partner no-show is only before they arrive at the stop', 409, 'PARTNER_NO_SHOW_TOO_LATE');
+  }
+  if (stop.arrivedAt || stop.departedAt || mine.boardedAt) {
+    throw bad('Partner no-show is only before they arrive at the stop', 409, 'PARTNER_NO_SHOW_TOO_LATE');
+  }
+
+  const presentKm = Number(ridesCfg.passengerPresentKm) || 0.25;
+  const dist = haversineKm(plat, plng, stop.lat, stop.lng);
+  if (dist > presentKm) {
+    throw bad(
+      `Go to the agreed stop (within ${Math.round(presentKm * 1000)} m) to report partner no-show`,
+      409,
+      'PARTNER_NO_SHOW_TOO_FAR',
+      { meters: Math.round(presentKm * 1000) }
+    );
+  }
+
+  const bookedAt = mine.createdAt ? new Date(mine.createdAt).getTime() : 0;
+  const startedAt = trip.startedAt ? new Date(trip.startedAt).getTime() : 0;
+  const boardAt = stop.scheduledAt ? new Date(stop.scheduledAt).getTime() : 0;
+  const responseSec = Math.max(60, Number(ridesCfg.acceptResponseSec) || 90);
+  const minWaitMs = (responseSec + 180) * 1000;
+  const readyAt = Math.max(bookedAt || 0, startedAt || 0, boardAt || 0);
+  if (readyAt && Date.now() < readyAt + minWaitMs) {
+    const left = Math.max(1, Math.ceil((readyAt + minWaitMs - Date.now()) / 60000));
+    throw bad(`Wait about ${left} more min for your partner before reporting`, 409, 'PARTNER_NO_SHOW_WAIT', {
+      minutes: left,
+    });
+  }
+
+  const unpaid =
+    isUnpaidParcel(mine) ||
+    (mine.paymentStatus === 'PENDING' && ['CASH', 'UPI'].includes(mine.paymentMethod));
+  const refundAmt = unpaid ? 0 : Number(mine.fare) || 0;
+
+  const out = await prisma.$transaction(async (tx) => {
+    const locked = await lockTrip(tx, mine.tripId);
+    const booking = locked.bookings.find((b) => b.id === mine.id);
+    if (!booking || booking.status !== 'CONFIRMED') {
+      throw bad('This booking can no longer be cancelled', 409, 'CANCEL_NOT_ALLOWED');
+    }
+    const lockedStop = locked.stops.find((s) => s.seq === booking.fromSeq) || locked.stops[booking.fromSeq];
+    if (lockedStop?.arrivedAt || lockedStop?.departedAt || booking.boardedAt) {
+      throw bad('Partner no-show is only before they arrive at the stop', 409, 'PARTNER_NO_SHOW_TOO_LATE');
+    }
+    await tx.routeBooking.update({
+      where: { id: booking.id },
+      data: {
+        status: 'CANCELLED',
+        cancelledAt: new Date(),
+        cancelledBy: 'CUSTOMER',
+        cancelReason: 'Partner not coming',
+        refundAmt,
+        paymentStatus: unpaid ? 'CANCELLED' : refundAmt > 0 ? 'REFUNDED' : booking.paymentStatus,
+      },
+    });
+    if (booking.couponCode) {
+      await tx.coupon.updateMany({
+        where: { code: booking.couponCode, usedCount: { gt: 0 } },
+        data: { usedCount: { decrement: 1 } },
+      });
+    }
+    if (!unpaid && refundAmt > 0) {
+      await refundTx(tx, booking, refundAmt, `Refund · ${locked.tripNumber} · ${booking.code}`);
+    }
+    const promoted = await promoteWaitlistTx(tx, locked.id);
+    return { booking, trip: locked, promoted };
+  });
+
+  if (refundAmt > 0) {
+    await flushPrepaidRefunds([
+      { booking: out.booking, amount: refundAmt, note: `Refund · ${out.trip.tripNumber} · ${out.booking.code}` },
+    ]);
+  }
+  require('./parcelTrackLinkService')
+    .onRouteBookingEnded(out.booking.id, { status: 'CANCELLED' })
+    .catch(() => {});
+  if (out.trip.driverId) {
+    require('./rideReliabilityService')
+      .addPartnerStrike(out.trip.driverId, 'Partner not coming')
+      .catch(() => {});
+  }
+  notifyPartner(out.trip, 'Booking cancelled', `${out.booking.code} cancelled — partner not coming`, {
+    bookingId: out.booking.id,
+  });
+  notifyPromoted(out.promoted);
+  return { id: out.booking.id, status: 'CANCELLED', refund: refundAmt };
+}
+
 /** Confirm waitlisted bookings that now fit, oldest first. Must run inside a trip-locked tx. */
 async function promoteWaitlistTx(tx, tripId) {
   const trip = await tx.routeTrip.findUnique({ where: { id: tripId }, include: { stops: { orderBy: { seq: 'asc' } }, bookings: true } });
@@ -4070,6 +4186,7 @@ module.exports = {
   confirmPrepaidBooking,
   cancelPreview,
   cancelBooking,
+  passengerReportPartnerNoShow,
   bookingView,
   rateBooking,
   myBookings,

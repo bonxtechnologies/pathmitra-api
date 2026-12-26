@@ -333,7 +333,9 @@ router.post('/:id/no-show/partner', authenticate, requireRoles('CUSTOMER'), asyn
       req.user.customer.id,
       { lat, lng, io: req.app.get('io') }
     );
-    const presented = await presentRide(updated, { hideStartPin: false });
+    const presented = updated?.rideNumber
+      ? await presentRide(updated, { hideStartPin: false })
+      : updated;
     return success(res, presented, 'Partner marked no-show');
   } catch (e) {
     next(e);

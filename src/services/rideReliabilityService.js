@@ -390,11 +390,25 @@ async function partnerReportPassengerNoShow(rideId, driverId, { io } = {}) {
  */
 async function passengerReportPartnerNoShow(rideId, customerId, { lat, lng, io } = {}) {
   const cfg = await ridesCfg();
-  const ride = await prisma.ride.findUnique({
-    where: { id: rideId },
+  const ride = await prisma.ride.findFirst({
+    where: { OR: [{ id: rideId }, { rideNumber: String(rideId || '') }] },
     include: { customer: true, driver: true },
   });
-  if (!ride || ride.customerId !== customerId) throw bad('Ride not found', 404, 'NOT_FOUND');
+  if (!ride) {
+    const booking = await prisma.routeBooking.findFirst({
+      where: { id: rideId, customerId },
+      select: { id: true },
+    });
+    if (booking) {
+      return require('./routeTripService').passengerReportPartnerNoShow(
+        { customer: { id: customerId } },
+        booking.id,
+        { lat, lng }
+      );
+    }
+    throw bad('Ride not found', 404, 'NOT_FOUND');
+  }
+  if (ride.customerId !== customerId) throw bad('Ride not found', 404, 'NOT_FOUND');
   if (!['ASSIGNED', 'DRIVER_ARRIVING'].includes(ride.status)) {
     throw bad('Partner no-show is only before they arrive at the stop', 409, 'PARTNER_NO_SHOW_TOO_LATE');
   }
