@@ -52,13 +52,18 @@ app.use(tracing.tagRequest);
 
 const PRIVATE_IP = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|::ffff:(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\.)/;
 
-/** Prometheus scrape: METRICS_TOKEN bearer, or (without a token) only from a private socket address */
+/** Use the proxy-aware client IP. Render/ALB sockets are private even for public callers. */
+function clientIsPrivate(req) {
+  const ip = String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  return PRIVATE_IP.test(ip) || PRIVATE_IP.test(`::ffff:${ip}`);
+}
+
+/** Prometheus scrape: METRICS_TOKEN bearer, or (without a token) only from a private client */
 app.get('/metrics', async (req, res) => {
   const header = req.headers.authorization || '';
-  const remote = String(req.socket?.remoteAddress || '');
   const allowed = config.metricsToken
     ? header === `Bearer ${config.metricsToken}`
-    : PRIVATE_IP.test(remote);
+    : clientIsPrivate(req);
   if (!allowed) return res.status(404).end();
   const io = app.get('io');
   const background = runsBackground();
@@ -113,7 +118,7 @@ app.get('/health', (req, res) => {
   const redis = require('./config/redis');
   const locationStore = require('./services/locationStore');
   const firebase = require('./config/firebase');
-  const details = PRIVATE_IP.test(String(req.socket?.remoteAddress || ''));
+  const details = clientIsPrivate(req);
   res.json({
     success: true,
     service: 'pathmitra-api',
@@ -151,7 +156,7 @@ app.get('/health/ready', async (req, res) => {
     /* reported below */
   }
   const ok = checks.db && checks.redis && !shuttingDown;
-  const details = PRIVATE_IP.test(String(req.socket?.remoteAddress || ''));
+  const details = clientIsPrivate(req);
   if (!details) {
     return res.status(ok ? 200 : 503).json({ success: ok });
   }

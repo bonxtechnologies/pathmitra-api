@@ -131,6 +131,15 @@ test('GET /health responds without auth', async () => {
   assert.ok(res.headers['x-request-id']);
 });
 
+test('GET /health hides internals from public clients', async () => {
+  const res = await request(app).get('/health').set('X-Forwarded-For', '8.8.8.8');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.service, 'pathmitra-api');
+  assert.equal(res.body.pid, undefined);
+  assert.equal(res.body.redis, undefined);
+  assert.equal(res.body.env, undefined);
+});
+
 test('unknown API route returns JSON 404', async () => {
   const res = await request(app).get('/api/does-not-exist');
   assert.equal(res.status, 404);
@@ -285,9 +294,11 @@ test('expired access tokens get a TOKEN_EXPIRED code so apps know to refresh', a
 test('/metrics is not served to public addresses', async () => {
   const spoofed = await request(app).get('/metrics').set('X-Forwarded-For', '10.0.0.8');
   const local = await request(app).get('/metrics');
+  const publicClient = await request(app).get('/metrics').set('X-Forwarded-For', '8.8.8.8');
   assert.equal(local.status, 200);
   assert.match(local.text, /http_requests_total/);
   assert.equal(spoofed.status, 200);
+  assert.equal(publicClient.status, 404);
 });
 
 test('suspended users cannot log in', async () => {
