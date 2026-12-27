@@ -30,6 +30,8 @@ const ALLOWED_TYPES = {
   'audio/x-wav': 'wav',
   'audio/webm': 'webm',
   'audio/3gpp': '3gp',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
 };
 
 const PURPOSES = new Set([
@@ -39,12 +41,16 @@ const PURPOSES = new Set([
   'RIDE_SELFIE',
   'RIDE_VOICE',
   'CHAT_IMAGE',
+  /** Sender parcel photos + short video — sender / receiver / admin only */
+  'PARCEL_MEDIA',
   /** Admin promo push banners — served via permanent public URL for FCM */
   'NOTIFY_IMAGE',
 ]);
 const IMAGE_PURPOSES = new Set(['AVATAR', 'VEHICLE', 'RIDE_SELFIE', 'CHAT_IMAGE', 'NOTIFY_IMAGE']);
 /** FCM-friendly cap for shade images (well under the 1MB platform limit). */
 const NOTIFY_IMAGE_MAX_BYTES = 200 * 1024;
+/** 15s parcel clip — keep above default 8 MB image cap */
+const PARCEL_VIDEO_MAX_BYTES = 25 * 1024 * 1024;
 
 let s3Client = null;
 function s3() {
@@ -86,6 +92,13 @@ async function createUpload({ purpose, ownerId, docType, contentType, size }) {
   if (purpose === 'KYC' && ct.startsWith('image/') && ct !== 'image/webp') {
     throw badRequest('KYC images must be uploaded as WebP (image/webp)');
   }
+  if (purpose === 'PARCEL_MEDIA') {
+    const imageOk = ct === 'image/webp';
+    const videoOk = ct === 'video/mp4' || ct === 'video/quicktime';
+    if (!imageOk && !videoOk) {
+      throw badRequest('Parcel media must be a WebP photo or a short MP4 / MOV video');
+    }
+  }
   const ext = ALLOWED_TYPES[ct];
   if (!ext) {
     if (ct.startsWith('image/')) {
@@ -93,12 +106,18 @@ async function createUpload({ purpose, ownerId, docType, contentType, size }) {
     }
     throw badRequest('Unsupported file type for this upload');
   }
-  const maxBytes = purpose === 'NOTIFY_IMAGE' ? NOTIFY_IMAGE_MAX_BYTES : config.aws.maxUploadBytes;
+  const isParcelVideo = purpose === 'PARCEL_MEDIA' && (ct === 'video/mp4' || ct === 'video/quicktime');
+  const maxBytes =
+    purpose === 'NOTIFY_IMAGE'
+      ? NOTIFY_IMAGE_MAX_BYTES
+      : isParcelVideo
+        ? PARCEL_VIDEO_MAX_BYTES
+        : config.aws.maxUploadBytes;
   if (size != null && Number(size) > maxBytes) {
     throw badRequest(
       purpose === 'NOTIFY_IMAGE'
         ? 'Notify image must be WebP under 200 KB'
-        : `File too large (max ${Math.round(config.aws.maxUploadBytes / 1024 / 1024)} MB)`
+        : `File too large (max ${Math.round(maxBytes / 1024 / 1024)} MB)`
     );
   }
 
@@ -165,7 +184,7 @@ function isAdminViewableReference(fileUrl) {
   else if (s.startsWith(`s3://${config.aws.s3Bucket}/`)) key = s.slice(`s3://${config.aws.s3Bucket}/`.length);
   else return false;
   if (!key || key.includes('..')) return false;
-  return /^(kyc|vehicle|avatar|notify_image)\//.test(key);
+  return /^(kyc|vehicle|avatar|notify_image|parcel_media)\//.test(key);
 }
 
 async function signViewUrl(fileUrl) {
@@ -264,7 +283,18 @@ async function openReadStream(fileUrl) {
     const full = localPath(key);
     if (!fs.existsSync(full)) return null;
     const ext = path.extname(full).toLowerCase();
-    const contentType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    const contentType =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.mp4'
+            ? 'video/mp4'
+            : ext === '.mov'
+              ? 'video/quicktime'
+              : ext === '.pdf'
+                ? 'application/pdf'
+                : 'image/jpeg';
     return { stream: fs.createReadStream(full), contentType };
   }
   return null;
@@ -349,6 +379,7 @@ function notifyImageRefFromKey(key) {
 module.exports = {
   ALLOWED_TYPES,
   NOTIFY_IMAGE_MAX_BYTES,
+  PARCEL_VIDEO_MAX_BYTES,
   createUpload,
   isOwnedReference,
   isAdminViewableReference,

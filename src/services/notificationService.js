@@ -547,8 +547,12 @@ function notifyRideStatus(ride, actorUserId) {
     if (customerUserId && customerUserId !== actorUserId && !customerAlready) {
       jobs.push(notifyUser(customerUserId, title, body, i18nData, { channelId: 'rides' }));
     }
-    // Parcel receiver with the app — live delivery updates
-    if (String(ride.type || '').toUpperCase() === 'PARCEL' && ride.receiverPhone) {
+    // Parcel receiver with the app — only after pickup / delivery
+    if (
+      String(ride.type || '').toUpperCase() === 'PARCEL' &&
+      ride.receiverPhone &&
+      (ride.status === 'IN_PROGRESS' || ride.status === 'COMPLETED')
+    ) {
       try {
         const parcelTrack = require('./parcelTrackService');
         const receiverUserId = await parcelTrack.findReceiverUserIdByPhone(ride.receiverPhone);
@@ -618,10 +622,72 @@ function notifyRideStatus(ride, actorUserId) {
   })().catch((e) => console.error('[notify] ride', e.message));
 }
 
+/**
+ * Notify the parcel receiver (app push if they have an account) and SMS a track link.
+ * Never throws.
+ */
+function notifyParcelReceiver(rideOrBooking, kind = 'onTheWay') {
+  (async () => {
+    const parcelTrack = require('./parcelTrackService');
+    const parcelTrackLink = require('./parcelTrackLinkService');
+    const smsService = require('./smsService');
+    const { t, getUserLocale } = require('../lib/notifyI18n');
+    const phone = parcelTrack.normalizePhone(rideOrBooking?.receiverPhone);
+    if (!phone) return;
+
+    const isRoute =
+      String(rideOrBooking?.kind || '').toUpperCase() === 'PARCEL' || Boolean(rideOrBooking?.tripId);
+    const receiverUserId = await parcelTrack.findReceiverUserIdByPhone(phone);
+    const senderUserId = rideOrBooking?.customer?.userId || rideOrBooking?.customer?.user?.id || null;
+
+    let url = null;
+    try {
+      if (senderUserId) {
+        const owner = { id: senderUserId, customer: { id: rideOrBooking.customerId } };
+        const link = isRoute
+          ? await parcelTrackLink.createForRouteBooking(owner, rideOrBooking.id)
+          : await parcelTrackLink.createForCityRide(owner, rideOrBooking.id);
+        url = link?.url || null;
+      }
+    } catch (e) {
+      console.warn('[notify] parcel track link', e.message);
+    }
+
+    const delivered = kind === 'delivered';
+    const titleKey = delivered ? 'notify.parcel.delivered.title' : 'notify.parcel.onTheWay.title';
+    const bodyKey = delivered ? 'notify.parcel.delivered.body' : 'notify.parcel.onTheWay.body';
+
+    if (receiverUserId && receiverUserId !== senderUserId) {
+      const locale = await getUserLocale(receiverUserId);
+      await notifyUser(
+        receiverUserId,
+        t(locale, titleKey),
+        t(locale, bodyKey),
+        {
+          type: isRoute ? 'ROUTE_BOOKING' : 'RIDE',
+          rideId: isRoute ? undefined : rideOrBooking.id,
+          bookingId: isRoute ? rideOrBooking.id : undefined,
+          parcelRole: 'receiver',
+          i18nTitleKey: titleKey,
+          i18nBodyKey: bodyKey,
+        },
+        { channelId: 'rides' }
+      );
+    }
+
+    if (url) {
+      const locale = receiverUserId ? await getUserLocale(receiverUserId) : 'en';
+      const sms = t(locale, delivered ? 'notify.parcel.smsDelivered' : 'notify.parcel.smsOnTheWay', { link: url });
+      await smsService.sendText(phone, sms);
+    }
+  })().catch((e) => console.warn('[notify] parcel receiver', e.message));
+}
+
 module.exports = {
   notifyUser,
   pushMany,
   notifyRideStatus,
+  notifyParcelReceiver,
   deliverToUser,
   isExpoToken,
   isFcmToken,

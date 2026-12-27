@@ -110,6 +110,11 @@ router.delete('/bookings/:id/track-link', passenger, wrap(async (req, res) => {
   success(res, await parcelTrackLinkService.revokeForRouteBooking(req.user, req.params.id), 'Track link revoked');
 }));
 
+router.post('/bookings/:id/parcel-media/view', passenger, wrap(async (req, res) => {
+  const parcelMedia = require('../services/parcelMediaService');
+  success(res, await parcelMedia.viewRouteMedia(req.user, req.params.id, req.body?.fileUrl));
+}));
+
 router.get('/bookings/:id', passenger, wrap(async (req, res) => {
   success(res, await routeTripService.bookingView(req.params.id, req.user));
 }));

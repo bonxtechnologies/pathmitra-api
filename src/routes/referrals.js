@@ -25,7 +25,10 @@ router.get('/friends', async (req, res, next) => {
     if (!['ALL', 'PENDING', 'COMPLETED'].includes(status)) {
       return fail(res, 'status must be ALL, PENDING, or COMPLETED');
     }
-    const data = await referralService.listFriends(req.user.id, status);
+    const data = await referralService.listFriends(req.user.id, status, {
+      limit: req.query.limit,
+      offset: req.query.offset,
+    });
     return success(res, data);
   } catch (e) {
     next(e);

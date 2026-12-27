@@ -9,11 +9,12 @@ const prisma = require('../config/db');
 const config = require('../config');
 const locationStore = require('./locationStore');
 const parcelTrackService = require('./parcelTrackService');
+const storage = require('./storageService');
 
 const bad = (message, status = 400) => Object.assign(new Error(message), { status });
 
-const ACTIVE_CITY = new Set(['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS']);
-const ACTIVE_BOOK = new Set(['CONFIRMED', 'BOARDED']);
+const ACTIVE_CITY = new Set(['IN_PROGRESS']);
+const ACTIVE_BOOK = new Set(['BOARDED']);
 
 function shareBase() {
   return String(config.parcelTrack?.shareBaseUrl || 'https://pathmitraindia.com/p')
@@ -124,6 +125,10 @@ function expiresFor(status, completedAt) {
  */
 async function createForCityRide(user, rideId) {
   const ride = await assertSenderOwnsCityRide(user, rideId);
+  const s = String(ride.status || '').toUpperCase();
+  if (s !== 'IN_PROGRESS' && s !== 'COMPLETED') {
+    throw Object.assign(new Error('Pick up the parcel first'), { status: 409, code: 'PARCEL_NOT_BOARDED' });
+  }
   const token = mintToken();
   const tokenHash = hashToken(token);
   const expiresAt = expiresFor(ride.status, ride.completedAt);
@@ -154,6 +159,10 @@ async function createForCityRide(user, rideId) {
 
 async function createForRouteBooking(user, bookingId) {
   const booking = await assertSenderOwnsRouteBooking(user, bookingId);
+  const s = String(booking.status || '').toUpperCase();
+  if (s !== 'BOARDED' && s !== 'COMPLETED') {
+    throw Object.assign(new Error('Pick up the parcel first'), { status: 409, code: 'PARCEL_NOT_BOARDED' });
+  }
   const token = mintToken();
   const tokenHash = hashToken(token);
   const expiresAt = expiresFor(booking.status, booking.completedAt);
@@ -209,6 +218,9 @@ async function onCityRideEnded(rideId, { status, completedAt } = {}) {
       where: { rideId, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+    require('./parcelMediaService')
+      .purgeUnpickedCityRide(rideId)
+      .catch((e) => console.warn('[parcel-media] city purge', e.message));
     return;
   }
   if (s === 'COMPLETED') {
@@ -223,11 +235,14 @@ async function onCityRideEnded(rideId, { status, completedAt } = {}) {
 async function onRouteBookingEnded(routeBookingId, { status, completedAt } = {}) {
   if (!routeBookingId) return;
   const s = String(status || '').toUpperCase();
-  if (s === 'CANCELLED') {
+  if (s === 'CANCELLED' || s === 'NO_SHOW') {
     await prisma.parcelTrackLink.updateMany({
       where: { routeBookingId, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+    require('./parcelMediaService')
+      .purgeUnpickedRouteBooking(routeBookingId)
+      .catch((e) => console.warn('[parcel-media] route purge', e.message));
     return;
   }
   if (s === 'COMPLETED') {
@@ -290,6 +305,29 @@ function vehicleKindFromCategory(category) {
   return 'parcel';
 }
 
+async function signedParcelMedia(row) {
+  const photos = Array.isArray(row?.parcelPhotoUrls) ? row.parcelPhotoUrls.filter(Boolean) : [];
+  const videoRef = String(row?.parcelVideoUrl || '').trim();
+  const photoUrls = [];
+  for (const ref of photos.slice(0, 4)) {
+    try {
+      const url = await storage.signViewUrl(ref);
+      if (url) photoUrls.push(url);
+    } catch {
+      /* skip a broken ref */
+    }
+  }
+  let videoUrl = null;
+  if (videoRef) {
+    try {
+      videoUrl = await storage.signViewUrl(videoRef);
+    } catch {
+      videoUrl = null;
+    }
+  }
+  return { photoUrls, videoUrl };
+}
+
 async function snapshotFromLink(row) {
   if (row.rideId) {
     const ride = await prisma.ride.findUnique({
@@ -302,6 +340,9 @@ async function snapshotFromLink(row) {
     });
     if (!ride) throw bad('Parcel not found', 404);
     if (ride.status === 'CANCELLED') throw bad('This parcel was cancelled', 404);
+    if (!['IN_PROGRESS', 'COMPLETED'].includes(String(ride.status || '').toUpperCase())) {
+      throw bad('Pick up the parcel first', 409);
+    }
 
     // Auto-soft-expire completed past grace
     if (ride.status === 'COMPLETED' && ride.completedAt) {
@@ -323,6 +364,13 @@ async function snapshotFromLink(row) {
       }
     }
 
+    const media = await signedParcelMedia(ride);
+    const rideService = require('./rideService');
+    const dropPin =
+      ride.status === 'COMPLETED'
+        ? null
+        : await rideService.ensureReceiverDropPin(ride);
+
     return {
       kind: 'CITY',
       rideId: ride.id,
@@ -336,6 +384,12 @@ async function snapshotFromLink(row) {
       pickupHint: placeHint(ride.pickupAddress, 1),
       dropHint: placeHint(ride.dropAddress, 1),
       dropLandmark: ride.dropLandmark ? String(ride.dropLandmark).slice(0, 48) : null,
+      parcelDesc: ride.parcelDesc ? String(ride.parcelDesc).slice(0, 80) : null,
+      parcelWeightKg: ride.parcelWeightKg != null ? Number(ride.parcelWeightKg) : null,
+      receiverName: ride.receiverName ? String(ride.receiverName).slice(0, 60) : null,
+      handoverCode: dropPin,
+      photoUrls: media.photoUrls,
+      videoUrl: media.videoUrl,
       vehicleHint: ride.category?.name || ride.vehicle?.category?.name || 'Parcel',
       vehicleKind: vehicleKindFromCategory(ride.category || ride.vehicle?.category),
       vehicleModel: ride.vehicle?.model ? String(ride.vehicle.model).slice(0, 40) : null,
@@ -368,6 +422,9 @@ async function snapshotFromLink(row) {
     });
     if (!booking) throw bad('Parcel not found', 404);
     if (booking.status === 'CANCELLED') throw bad('This parcel was cancelled', 404);
+    if (!['BOARDED', 'COMPLETED'].includes(String(booking.status || '').toUpperCase())) {
+      throw bad('Pick up the parcel first', 409);
+    }
     if (booking.status === 'COMPLETED' && booking.completedAt) {
       const until = new Date(booking.completedAt.getTime() + afterCompleteMs());
       if (until.getTime() < Date.now()) throw bad('Link expired', 404);
@@ -384,6 +441,8 @@ async function snapshotFromLink(row) {
       partner = coarseCoord(Number(booking.trip.currentLat), Number(booking.trip.currentLng));
     }
 
+    const media = await signedParcelMedia(booking);
+
     return {
       kind: 'ROUTE',
       rideId: null,
@@ -396,6 +455,13 @@ async function snapshotFromLink(row) {
       pickupHint: from?.name || from?.city || null,
       dropHint: to?.name || to?.city || null,
       dropLandmark: null,
+      parcelDesc: booking.parcelDesc ? String(booking.parcelDesc).slice(0, 80) : null,
+      parcelWeightKg: booking.parcelWeightKg != null ? Number(booking.parcelWeightKg) : null,
+      receiverName: booking.receiverName ? String(booking.receiverName).slice(0, 60) : null,
+      handoverCode:
+        booking.status === 'COMPLETED' ? null : booking.receiverCode || null,
+      photoUrls: media.photoUrls,
+      videoUrl: media.videoUrl,
       vehicleHint: booking.trip.vehicle?.category?.name || 'Parcel',
       vehicleKind: vehicleKindFromCategory(booking.trip.vehicle?.category),
       vehicleModel: booking.trip.vehicle?.model

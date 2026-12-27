@@ -107,7 +107,7 @@ const runsBackground = () => config.role === 'all' || config.role === 'worker';
 if (servesHttpApi()) {
   app.post('/api/payments/razorpay/webhook', express.raw({ type: 'application/json', limit: '1mb' }), razorpayWebhook);
   // Local disk PUT must read binary before express.json() touches the stream
-  app.put('/api/uploads/local', express.raw({ type: () => true, limit: config.aws.maxUploadBytes }));
+  app.put('/api/uploads/local', express.raw({ type: () => true, limit: 25 * 1024 * 1024 }));
 }
 
 app.use(express.json({ limit: '2mb' }));
@@ -249,7 +249,7 @@ function sendParcelTrackPage(res, token, status = 200) {
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy':
-      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: https:; frame-src https://www.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'none'",
+      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: https: http:; media-src 'self' https: http: blob:; frame-src https://www.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'none'",
   });
   return res.send(html);
 }

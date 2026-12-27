@@ -48,7 +48,11 @@ async function arriveRadiusKm() {
 function rideRole(ride, user, req) {
   if (user.customer && ride.customerId === user.customer.id) return 'customer';
   if (user.driver && ride.driverId === user.driver.id) return 'driver';
-  if (parcelTrackService.isCityParcelReceiver(ride, user)) return 'receiver';
+  if (parcelTrackService.isCityParcelReceiver(ride, user)) {
+    const s = String(ride.status || '').toUpperCase();
+    if (s === 'IN_PROGRESS' || s === 'COMPLETED' || (s === 'CANCELLED' && ride.startedAt)) return 'receiver';
+    return null;
+  }
   if (req?.can?.('rides.view')) return 'admin';
   return null;
 }
@@ -137,6 +141,7 @@ router.post('/', authenticate, requireRoles('CUSTOMER'), idempotency(true), asyn
   try {
     if (!req.user.customer) return fail(res, 'Customer profile required', 400);
     const ride = await rideService.createRide(req.user.customer.id, req.body);
+    const presentedCreated = await presentRide(ride, { hideStartPin: false });
 
     // Stay SEARCHING — batch dispatch worker assigns for global min ETA
     // (avoids greedy "first passenger steals nearest partner")
@@ -161,7 +166,6 @@ router.post('/', authenticate, requireRoles('CUSTOMER'), idempotency(true), asyn
         durationMin: ride.durationMin,
         routePolyline: ride.routePolyline || null,
         paymentMethod: ride.paymentMethod,
-        parcelDesc: ride.parcelDesc,
         parcelWeightKg: ride.parcelWeightKg,
         fromCity: ride.fromCity,
         toCity: ride.toCity,
@@ -171,7 +175,7 @@ router.post('/', authenticate, requireRoles('CUSTOMER'), idempotency(true), asyn
     return success(
       res,
       {
-        ...ride,
+        ...presentedCreated,
         dispatch: 'queued',
         hint: 'Batch matcher runs every ~2.5s to minimise total pickup time',
       },
@@ -210,6 +214,17 @@ router.post('/:id/track-link', authenticate, requireRoles('CUSTOMER'), async (re
 router.delete('/:id/track-link', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
   try {
     return success(res, await parcelTrackLinkService.revokeForCityRide(req.user, req.params.id), 'Track link revoked');
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** Sender / receiver: signed view URL for a parcel photo or video on this ride */
+router.post('/:id/parcel-media/view', authenticate, requireRoles('CUSTOMER'), async (req, res, next) => {
+  try {
+    const parcelMedia = require('../services/parcelMediaService');
+    const out = await parcelMedia.viewCityMedia(req.user, req.params.id, req.body?.fileUrl);
+    return success(res, out);
   } catch (e) {
     next(e);
   }
@@ -284,7 +299,9 @@ router.get('/mine', authenticate, async (req, res, next) => {
     });
     const hideStartPin = req.user.role !== 'CUSTOMER';
     const presented = await Promise.all(
-      rides.map((r) => presentRide(r, { hideStartPin, asReceiver: false }))
+      rides.map((r) =>
+        presentRide(r, { hideStartPin, asReceiver: false, asPartner: hideStartPin })
+      )
     );
     return success(res, presented);
   } catch (e) {
@@ -316,7 +333,7 @@ router.post('/:id/no-show/passenger', authenticate, requireRoles('DRIVER'), asyn
       req.user.driver.id,
       { io: req.app.get('io') }
     );
-    const presented = await presentRide(updated, { hideStartPin: true });
+    const presented = await presentRide(updated, { hideStartPin: true, asPartner: true });
     return success(res, presented, 'Passenger marked no-show');
   } catch (e) {
     next(e);
@@ -390,6 +407,7 @@ router.get('/:id', authenticate, async (req, res, next) => {
       await presentRide(ride, {
         hideStartPin: role === 'driver' || role === 'receiver' || role === 'admin',
         asReceiver: role === 'receiver',
+        asPartner: role === 'driver',
       })
     );
   } catch (e) {
@@ -419,7 +437,7 @@ router.post('/:id/accept', authenticate, requireRoles('DRIVER'), async (req, res
     // Atomic CAS inside assignDriver — concurrent accepts share one winner
     const assigned = await rideService.assignDriver(req.params.id, req.user.driver.id);
     await dispatchService.clearOfferLock(req.params.id, req.user.driver.id);
-    const forPartner = await presentRide(assigned, { hideStartPin: true });
+    const forPartner = await presentRide(assigned, { hideStartPin: true, asPartner: true });
     const forPassenger = await presentRide(assigned, { hideStartPin: false });
     const io = req.app.get('io');
     if (io) {
@@ -506,7 +524,6 @@ router.post('/:id/boost', authenticate, requireRoles('CUSTOMER'), async (req, re
         durationMin: ride.durationMin,
         routePolyline: ride.routePolyline || null,
         paymentMethod: ride.paymentMethod,
-        parcelDesc: ride.parcelDesc,
         parcelWeightKg: ride.parcelWeightKg,
         fromCity: ride.fromCity,
         toCity: ride.toCity,
@@ -520,7 +537,10 @@ router.post('/:id/boost', authenticate, requireRoles('CUSTOMER'), async (req, re
       });
     }
     const applied = Math.max(0, Math.round(Number(tipAmt) || 0));
-    const presented = await presentRide(ride, { hideStartPin: req.user.role !== 'CUSTOMER' });
+    const presented = await presentRide(ride, {
+      hideStartPin: req.user.role !== 'CUSTOMER',
+      asPartner: req.user.role !== 'CUSTOMER',
+    });
     return success(res, presented, applied > 0 ? 'Boost applied' : 'Boost cleared');
   } catch (e) {
     next(e);
@@ -562,7 +582,7 @@ router.post('/:id/selfie', authenticate, requireRoles('CUSTOMER', 'DRIVER'), asy
     const io = req.app.get('io');
     if (io) {
       const forPassenger = await presentRide(updated, { hideStartPin: false });
-      const forPartner = await presentRide(updated, { hideStartPin: true });
+      const forPartner = await presentRide(updated, { hideStartPin: true, asPartner: true });
       io.to(`ride:${updated.id}`).emit('ride:updated', forPartner);
       if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', forPassenger);
       if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', forPartner);
@@ -670,6 +690,10 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
 
     let updated;
     if (status === 'COMPLETED') {
+      if (String(ride.type || '').toUpperCase() === 'PARCEL') {
+        await rideService.ensureReceiverDropPin(ride);
+        rideService.assertReceiverDropPin(ride, req.body.receiverDropPin || req.body.receiverCode || req.body.otp);
+      }
       updated = await rideService.completeRide(req.params.id);
       await locationStore.clearRideLocation(req.params.id);
       // Trip-scoped only — delete selfie / voice files as soon as the ride ends
@@ -694,7 +718,10 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
       await rideSelfieService.purgeForRide(req.params.id).catch((e) => console.warn('[selfie] purge', e.message));
       await rideVoiceService.purgeForRide(req.params.id).catch((e) => console.warn('[voice] purge', e.message));
       updated = await prisma.ride.findUnique({ where: { id: req.params.id }, include: { ...RIDE_PUBLIC_INCLUDE, rating: true } }) || updated;
-      const presented = await presentRide(updated, { hideStartPin: role === 'driver' });
+      const presented = await presentRide(updated, {
+        hideStartPin: role === 'driver',
+        asPartner: role === 'driver',
+      });
       // Fault cancel already socket+notify'd inside cancelWithFault
       return success(res, presented, 'Status updated');
     } else if (status === 'DRIVER_ARRIVING' && role === 'driver') {
@@ -702,16 +729,23 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
     } else {
       updated = await rideService.updateRideStatus(req.params.id, status, arrivedExtra, { fromStatuses: TRANSITIONS[status] });
     }
-    const presented = await presentRide(updated, { hideStartPin: role === 'driver' });
+    const presented = await presentRide(updated, {
+      hideStartPin: role === 'driver',
+      asPartner: role === 'driver',
+    });
     const io = req.app.get('io');
     if (io) {
       const forPassenger = await presentRide(updated, { hideStartPin: false });
-      const forPartner = await presentRide(updated, { hideStartPin: true });
+      const forPartner = await presentRide(updated, { hideStartPin: true, asPartner: true });
       io.to(`ride:${updated.id}`).emit('ride:updated', forPartner);
       if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', forPassenger);
       if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', forPartner);
-      // Parcel receiver (app) — same live updates for on-the-way map
-      if (String(updated.type || '').toUpperCase() === 'PARCEL' && updated.receiverPhone) {
+      // Parcel receiver (app) — live map only after pickup
+      if (
+        String(updated.type || '').toUpperCase() === 'PARCEL' &&
+        updated.receiverPhone &&
+        (updated.status === 'IN_PROGRESS' || updated.status === 'COMPLETED')
+      ) {
         const receiverUserId = await parcelTrackService.findReceiverUserIdByPhone(updated.receiverPhone);
         if (receiverUserId && receiverUserId !== updated.customer?.userId) {
           const forReceiver = await presentRide(updated, { hideStartPin: true, asReceiver: true });
@@ -722,6 +756,12 @@ router.post('/:id/status', authenticate, async (req, res, next) => {
     // Complete is idempotent — a retry must not send Trip completed again
     if (!(status === 'COMPLETED' && ride.status === 'COMPLETED')) {
       notificationService.notifyRideStatus(updated, req.user.id);
+    }
+    if (String(updated.type || '').toUpperCase() === 'PARCEL' && status === 'IN_PROGRESS') {
+      notificationService.notifyParcelReceiver(updated, 'onTheWay').catch(() => {});
+    }
+    if (String(updated.type || '').toUpperCase() === 'PARCEL' && status === 'COMPLETED') {
+      notificationService.notifyParcelReceiver(updated, 'delivered').catch(() => {});
     }
     return success(res, presented, 'Status updated');
   } catch (e) {
@@ -757,7 +797,7 @@ router.post('/:id/verify-pickup', authenticate, requireRoles('DRIVER'), async (r
     });
     if (!ride || ride.driverId !== req.user.driver?.id) return fail(res, 'Ride not found', 404);
     const out = await rideService.verifyPickupPin(ride, req.body.startPin || req.body.otp);
-    const presented = await presentRide(ride, { hideStartPin: true });
+    const presented = await presentRide(ride, { hideStartPin: true, asPartner: true });
     const payload = { ...presented, pickupVerified: out.pickupVerified };
     const io = req.app.get('io');
     if (io) {

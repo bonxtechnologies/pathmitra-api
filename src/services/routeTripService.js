@@ -1661,12 +1661,22 @@ async function manifest(user, id) {
       status: safe.status,
       fromSeq: safe.fromSeq,
       toSeq: safe.toSeq,
-      name: safe.source === 'OFFLINE' ? 'Offline passenger' : byId[safe.customerId]?.name || 'Passenger',
-      phone: safe.source === 'OFFLINE' ? null : byId[safe.customerId]?.phone || null,
-      parcelDesc: safe.parcelDesc,
+      name:
+        safe.kind === 'PARCEL'
+          ? 'Parcel'
+          : safe.source === 'OFFLINE'
+            ? 'Offline passenger'
+            : byId[safe.customerId]?.name || 'Passenger',
+      phone:
+        safe.kind === 'PARCEL'
+          ? null
+          : safe.source === 'OFFLINE'
+            ? null
+            : byId[safe.customerId]?.phone || null,
+      parcelDesc: undefined,
       parcelWeightKg: safe.parcelWeightKg,
-      receiverName: safe.receiverName,
-      receiverPhone: safe.receiverPhone,
+      receiverName: undefined,
+      receiverPhone: safe.kind === 'PARCEL' ? safe.receiverPhone : undefined,
       fare: safe.fare,
       commissionPct: safe.commissionPct,
       paymentMethod: safe.paymentMethod,
@@ -1904,6 +1914,10 @@ async function book(user, tripId, body = {}) {
     if (!(Number(parcel.weightKg) > 0) || Number(parcel.weightKg) > 50) throw bad('Parcel weight must be between 0.1 and 50 kg');
     if (!String(parcel.receiverName || '').trim()) throw bad('Enter the receiver’s name');
     if (!/^[6-9]\d{9}$/.test(String(parcel.receiverPhone || '').replace(/\D/g, '').slice(-10))) throw bad('Enter the receiver’s 10-digit mobile');
+    const parcelMedia = require('./parcelMediaService');
+    const media = parcelMedia.parseIncomingMedia(parcel, user.id);
+    parcel.photoUrls = media.photos;
+    parcel.videoUrl = media.videoUrl;
   }
 
   const result = await prisma.$transaction(async (tx) => {
@@ -2129,6 +2143,8 @@ async function book(user, tripId, body = {}) {
           receiverName: String(parcel.receiverName).trim().slice(0, 60),
           receiverPhone: String(parcel.receiverPhone).replace(/\D/g, '').slice(-10),
           receiverCode: otp4(),
+          parcelPhotoUrls: parcel.photoUrls || [],
+          parcelVideoUrl: parcel.videoUrl || null,
         }),
         paymentMethod: pay,
         paymentStatus: walletPay ? 'HELD' : 'PENDING',
@@ -2359,6 +2375,11 @@ async function expirePendingPayments() {
       where: { purpose: prepaid.ROUTE_PREPAID, referenceId: b.id, status: 'PENDING' },
       data: { status: 'FAILED' },
     });
+    if (b.kind === 'PARCEL') {
+      require('./parcelTrackLinkService')
+        .onRouteBookingEnded(b.id, { status: 'CANCELLED' })
+        .catch(() => {});
+    }
   }
   return stale.length;
 }
@@ -2625,8 +2646,11 @@ async function bookingView(id, user) {
   if (!booking && user) {
     const byId = await prisma.routeBooking.findUnique({ where: { id } });
     if (byId && parcelTrack.isRouteParcelReceiver(byId, user)) {
-      booking = byId;
-      asReceiver = true;
+      const s = String(byId.status || '').toUpperCase();
+      if (s === 'BOARDED' || s === 'COMPLETED' || (s === 'CANCELLED' && byId.boardedAt)) {
+        booking = byId;
+        asReceiver = true;
+      }
     }
   }
   if (!booking) throw bad('Booking not found', 404);
@@ -2687,7 +2711,7 @@ async function bookingView(id, user) {
     boardingOtp:
       !asReceiver && ['CONFIRMED', 'BOARDED'].includes(booking.status) ? booking.boardingOtp : null,
     receiverCode:
-      asReceiver && ['CONFIRMED', 'BOARDED'].includes(booking.status) ? booking.receiverCode : safeBooking.receiverCode,
+      asReceiver && ['CONFIRMED', 'BOARDED'].includes(booking.status) ? booking.receiverCode : null,
     waitlistPosition: asReceiver ? null : waitlistPosition,
     selfie: asReceiver ? null : rideSelfieService.routeGate(t, booking, safety),
     distanceKm,
@@ -3055,6 +3079,20 @@ async function depart(user, id, seq) {
       .filter((b) => !isPostpaidPending(b))
       .map((b) => ({ booking: b, amount: b.fare, note: `Waitlist refund · ${out.tripNumber} · ${b.code}` }))
   );
+  for (const b of out.noShows || []) {
+    if (b.kind === 'PARCEL') {
+      require('./parcelTrackLinkService')
+        .onRouteBookingEnded(b.id, { status: 'NO_SHOW' })
+        .catch(() => {});
+    }
+  }
+  for (const b of out.expired || []) {
+    if (b.kind === 'PARCEL') {
+      require('./parcelTrackLinkService')
+        .onRouteBookingEnded(b.id, { status: 'CANCELLED' })
+        .catch(() => {});
+    }
+  }
   notifyBookings(
     out.expired,
     'Waitlist not confirmed',
@@ -3121,10 +3159,26 @@ async function board(user, id, { otp, bookingId }) {
       }
       await tx.routeBooking.update({ where: { id: row.id }, data: { status: 'BOARDED', boardedAt: new Date() } });
     });
+    notifyParcelBoarded(booking).catch(() => {});
     return manifest(user, id);
   }
   await prisma.routeBooking.update({ where: { id: booking.id }, data: { status: 'BOARDED', boardedAt: new Date() } });
   return manifest(user, id);
+}
+
+async function notifyParcelBoarded(booking) {
+  if (!booking?.id || String(booking.kind || '').toUpperCase() !== 'PARCEL') return;
+  const row = await prisma.routeBooking.findUnique({
+    where: { id: booking.id },
+    include: { customer: { select: { userId: true } } },
+  });
+  if (!row) return;
+  require('./notificationService')
+    .notifyParcelReceiver(
+      { ...row, customer: { userId: row.customer?.userId || null }, customerId: row.customerId },
+      'onTheWay'
+    )
+    .catch(() => {});
 }
 
 async function deliverParcel(user, id, bookingId, { receiverCode }) {
@@ -3158,6 +3212,15 @@ async function deliverParcel(user, id, bookingId, { receiverCode }) {
       vars: () => ({ code: booking.code, receiverName: booking.receiverName || '' }),
     }
   ).catch(() => {});
+  prisma.customer
+    .findUnique({ where: { id: booking.customerId }, select: { userId: true } })
+    .then((customer) =>
+      require('./notificationService').notifyParcelReceiver(
+        { ...booking, customer: { userId: customer?.userId || null }, customerId: booking.customerId },
+        'delivered'
+      )
+    )
+    .catch(() => {});
   return manifest(user, id);
 }
 
@@ -3623,6 +3686,7 @@ async function complete(user, id) {
 
 async function finishTrip(id) {
   const waitlistRefunds = [];
+  const unpickedParcels = [];
   await prisma.$transaction(async (tx) => {
     const trip = await lockTrip(tx, id);
     const now = new Date();
@@ -3636,6 +3700,7 @@ async function finishTrip(id) {
           where: { id: b.id },
           data: { status: 'NO_SHOW', ...(unpaid && { paymentStatus: 'CANCELLED' }) },
         });
+        if (b.kind === 'PARCEL') unpickedParcels.push(b.id);
         // Wallet-held no-shows still settle; unpaid parcel / cash/UPI no-shows do not charge the partner
         if (!unpaid) await releaseTx(tx, trip, b);
       } else if (b.status === 'WAITLIST') {
@@ -3655,11 +3720,17 @@ async function finishTrip(id) {
           await refundTx(tx, b, b.fare, `Waitlist refund · ${trip.tripNumber} · ${b.code}`);
           waitlistRefunds.push({ booking: b, amount: b.fare, note: `Waitlist refund · ${trip.tripNumber} · ${b.code}` });
         }
+        if (b.kind === 'PARCEL') unpickedParcels.push(b.id);
       }
     }
     await tx.routeTrip.update({ where: { id }, data: { status: 'COMPLETED', completedAt: now } });
   });
   await flushPrepaidRefunds(waitlistRefunds);
+  for (const bookingId of unpickedParcels) {
+    require('./parcelTrackLinkService')
+      .onRouteBookingEnded(bookingId, { status: 'NO_SHOW' })
+      .catch(() => {});
+  }
 }
 
 /**
@@ -3747,6 +3818,13 @@ async function cancelTrip(id, { by, reason, penalty }) {
   ).catch(() => {});
   if (by !== 'DRIVER') notifyPartner(out.trip, 'Trip cancelled', `${out.trip.tripNumber} was cancelled${reason ? `: ${reason}` : ''}.`);
   rideSelfieService.purgeForRouteTrip(id).catch((e) => console.warn('[selfie] route purge', e.message));
+  for (const b of out.affected) {
+    if (b.kind === 'PARCEL') {
+      require('./parcelTrackLinkService')
+        .onRouteBookingEnded(b.id, { status: 'CANCELLED' })
+        .catch(() => {});
+    }
+  }
   return { cancelled: true, refunded: out.affected.length, penalty: out.charged };
 }
 

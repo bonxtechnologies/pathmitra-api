@@ -224,6 +224,57 @@
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
+    .proof {
+      margin-top: 12px;
+      padding: 10px;
+      border-radius: 12px;
+      background: var(--tile);
+      border: 1px solid #E8EEF8;
+    }
+    .proof-lbl {
+      font-size: 10px;
+      font-weight: 800;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 8px;
+    }
+    .proof-row {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+    .proof-row img, .proof-row video {
+      width: 72px;
+      height: 72px;
+      border-radius: 12px;
+      object-fit: cover;
+      background: #111827;
+      flex-shrink: 0;
+    }
+    .proof-row video { width: 120px; }
+    .code-box {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 12px;
+      background: #ECFDF5;
+      border: 1px solid #A7F3D0;
+      text-align: center;
+    }
+    .code-box .lbl { display: block; margin-bottom: 4px; }
+    .code-box .val {
+      font-size: 28px;
+      font-weight: 900;
+      letter-spacing: 0.18em;
+      color: var(--emerald);
+    }
+    .parcel-meta {
+      margin-top: 10px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--slate);
+    }
     .map {
       margin-top: 12px;
       flex: 1 1 auto;
@@ -473,6 +524,29 @@
           data.plateHint,
           data.partnerName,
         ]);
+        var parcelLine = oneLine([
+          data.parcelDesc,
+          data.parcelWeightKg != null ? data.parcelWeightKg + " kg" : "",
+          data.receiverName,
+        ]);
+        var photos = Array.isArray(data.photoUrls) ? data.photoUrls : [];
+        var proofHtml = "";
+        if (photos.length || data.videoUrl) {
+          proofHtml =
+            '<div class="proof"><div class="proof-lbl">Parcel photos & video</div><div class="proof-row">' +
+            photos.map(function (u) {
+              return '<img src="' + esc(u) + '" alt="Parcel photo" />';
+            }).join("") +
+            (data.videoUrl
+              ? '<video src="' + esc(data.videoUrl) + '" controls playsinline preload="metadata"></video>'
+              : "") +
+            "</div></div>";
+        }
+        var codeHtml = data.handoverCode
+          ? '<div class="code-box"><span class="lbl">Give this code to the partner</span><span class="val">' +
+            esc(data.handoverCode) +
+            "</span></div>"
+          : "";
 
         root.innerHTML =
           '<div class="head">' +
@@ -485,10 +559,13 @@
               '<p class="sub">' + esc(vehLine || "Parcel") + "</p>" +
             "</div>" +
           "</div>" +
+          (parcelLine ? '<div class="parcel-meta">' + esc(parcelLine) + "</div>" : "") +
           '<div class="meta">' +
             '<div class="row"><span class="dot pick"></span><div class="addr"><span class="lbl">From</span><span class="val">' + esc(data.pickupHint || "—") + "</span></div></div>" +
             '<div class="row"><span class="dot drop"></span><div class="addr"><span class="lbl">To</span><span class="val">' + esc(dropLine || "—") + "</span></div></div>" +
           "</div>" +
+          codeHtml +
+          proofHtml +
           '<div class="map" data-kind="' + esc(kind) + '">' + mapHtml + "</div>" +
           footHtml();
       }

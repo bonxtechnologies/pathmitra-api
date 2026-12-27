@@ -29,7 +29,7 @@ function parseRange(query) {
 /** Parse RouteBooking id from wallet reference (RB / RBR / RBE / RBC / RBQ). */
 function bookingIdFromRef(reference) {
   const ref = String(reference || '');
-  const m = ref.match(/^RB(?:R|E|C|Q)?:(.+)$/i);
+  const m = ref.match(/^RB(?:_UPI|[RECQP])?:([^:]+)$/i);
   return m ? m[1] : null;
 }
 
@@ -96,6 +96,11 @@ async function enrichWalletTxns(txns) {
             dropLng: true,
             fromCity: true,
             toCity: true,
+            paymentMethod: true,
+            paidVia: true,
+            cancelledBy: true,
+            cancelReason: true,
+            status: true,
             category: { select: { slug: true, name: true } },
           },
         })
@@ -106,6 +111,10 @@ async function enrichWalletTxns(txns) {
           select: {
             id: true,
             code: true,
+            paymentMethod: true,
+            cancelledBy: true,
+            cancelReason: true,
+            status: true,
             fromSeq: true,
             toSeq: true,
             trip: {
@@ -204,6 +213,10 @@ async function enrichWalletTxns(txns) {
         rideNumber: publicCode,
         fromLabel,
         toLabel,
+        paymentMethod: ride?.paymentMethod || booking?.paymentMethod || null,
+        paidVia: ride?.paidVia || null,
+        cancelledBy: ride?.cancelledBy || booking?.cancelledBy || null,
+        cancelReason: ride?.cancelReason || booking?.cancelReason || null,
       };
     })
   );

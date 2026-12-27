@@ -9,7 +9,7 @@ const router = express.Router();
 
 function ownerFor(user, purpose) {
   if (purpose === 'KYC' || purpose === 'VEHICLE') return user.driver?.id || null;
-  // AVATAR + RIDE_SELFIE + RIDE_VOICE + CHAT_IMAGE + NOTIFY_IMAGE: signed-in user id
+  // AVATAR + RIDE_SELFIE + RIDE_VOICE + CHAT_IMAGE + PARCEL_MEDIA + NOTIFY_IMAGE: signed-in user id
   return user.id;
 }
 
@@ -102,7 +102,11 @@ router.get('/local', async (req, res, next) => {
           ? 'image/png'
           : ext === 'pdf'
             ? 'application/pdf'
-            : 'image/jpeg';
+            : ext === 'mp4'
+              ? 'video/mp4'
+              : ext === 'mov'
+                ? 'video/quicktime'
+                : 'image/jpeg';
     res.set('Content-Type', contentType);
     res.set('Cross-Origin-Resource-Policy', 'cross-origin');
     res.set('Cache-Control', 'private, no-store');

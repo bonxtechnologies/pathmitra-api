@@ -14,8 +14,12 @@ const settingsService = require('../services/settingsService');
 const partitions = require('./partitions');
 
 const EVERY_MS = 10 * 60 * 1000;
+/** City / parcel search ends after 1 min — expire unmatched rides faster than the 10 min sweep. */
+const SEARCH_EXPIRE_MS = 20 * 1000;
 const LOCK_KEY = 'lock:maintenance';
+const SEARCH_LOCK_KEY = 'lock:search-expire';
 let timer = null;
+let searchTimer = null;
 let lastRetention = 0;
 let appRef = null;
 
@@ -98,17 +102,36 @@ async function longJob(key, ttlSec, fn) {
   }
 }
 
+async function expireSearches() {
+  const token = await redis.acquireLock(SEARCH_LOCK_KEY, 15);
+  if (!token) return;
+  try {
+    const unmatched = await rideService.expireUnmatchedSearches(appRef?.get?.('io'));
+    if (unmatched.cancelled) console.log('[maintenance] unmatched searches', unmatched);
+  } catch (e) {
+    console.warn('[maintenance] search expire', e.message);
+  } finally {
+    await redis.releaseLock(SEARCH_LOCK_KEY, token);
+  }
+}
+
 function startMaintenance(app) {
   appRef = app || null;
   if (timer) clearInterval(timer);
+  if (searchTimer) clearInterval(searchTimer);
   setTimeout(tick, 15000).unref?.();
   timer = setInterval(tick, EVERY_MS);
   timer.unref?.();
+  setTimeout(expireSearches, 8000).unref?.();
+  searchTimer = setInterval(expireSearches, SEARCH_EXPIRE_MS);
+  searchTimer.unref?.();
 }
 
 function stopMaintenance() {
   if (timer) clearInterval(timer);
+  if (searchTimer) clearInterval(searchTimer);
   timer = null;
+  searchTimer = null;
 }
 
 module.exports = { startMaintenance, stopMaintenance, retention, tick };

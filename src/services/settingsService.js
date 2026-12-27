@@ -117,9 +117,9 @@ const DEFAULTS = {
   rides: {
     /** Fallback SEARCHING timeout (minutes) when type-specific unset */
     searchTimeoutMin: 8,
-    searchTimeoutMinCity: 5,
+    searchTimeoutMinCity: 1,
     searchTimeoutMinMulti: 8,
-    searchTimeoutMinParcel: 8,
+    searchTimeoutMinParcel: 1,
     /**
      * Once per ride: push passenger when assigned partner is within this km of pickup
      * (ASSIGNED / DRIVER_ARRIVING). Default 3 km per client safety requirement.

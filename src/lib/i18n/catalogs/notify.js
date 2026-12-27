@@ -65,10 +65,15 @@ module.exports = {
     'notify.route.parcelDelivered.title': 'Parcel delivered',
     'notify.route.parcelDelivered.body': 'Your parcel {{code}} was delivered to {{receiverName}}.',
 
+    'notify.parcel.incoming.title': 'Parcel for you',
+    'notify.parcel.incoming.body': 'A parcel is booked for you. Open the app to track it live.',
     'notify.parcel.onTheWay.title': 'Parcel on the way',
     'notify.parcel.onTheWay.body': 'Your parcel is on the way — open the app to track live.',
     'notify.parcel.delivered.title': 'Parcel delivered',
     'notify.parcel.delivered.body': 'Your parcel has been delivered.',
+    'notify.parcel.smsTrack': 'Path Mitra: a parcel is booked for you. Track it here: {{link}}',
+    'notify.parcel.smsOnTheWay': 'Path Mitra: your parcel is on the way. Track it here: {{link}}',
+    'notify.parcel.smsDelivered': 'Path Mitra: your parcel has been delivered. {{link}}',
 
     'notify.referral.reward.title': 'Referral reward',
     'notify.referral.reward.body': 'You earned ₹{{amount}} ride credit. A friend completed their first activity.',
@@ -163,10 +168,15 @@ module.exports = {
     'notify.route.parcelDelivered.title': 'पार्सल डिलीवर हो गया',
     'notify.route.parcelDelivered.body': 'आपका पार्सल {{code}} {{receiverName}} को डिलीवर हो गया।',
 
+    'notify.parcel.incoming.title': 'आपके लिए पार्सल',
+    'notify.parcel.incoming.body': 'आपके लिए एक पार्सल बुक हुआ है। लाइव ट्रैक करने के लिए ऐप खोलें।',
     'notify.parcel.onTheWay.title': 'पार्सल रास्ते में है',
     'notify.parcel.onTheWay.body': 'आपका पार्सल रास्ते में है — लाइव ट्रैक करने के लिए ऐप खोलें।',
     'notify.parcel.delivered.title': 'पार्सल डिलीवर हो गया',
     'notify.parcel.delivered.body': 'आपका पार्सल डिलीवर कर दिया गया है।',
+    'notify.parcel.smsTrack': 'Path Mitra: आपके लिए पार्सल बुक हुआ है। यहाँ ट्रैक करें: {{link}}',
+    'notify.parcel.smsOnTheWay': 'Path Mitra: आपका पार्सल रास्ते में है। यहाँ ट्रैक करें: {{link}}',
+    'notify.parcel.smsDelivered': 'Path Mitra: आपका पार्सल डिलीवर हो गया है। {{link}}',
 
     'notify.referral.reward.title': 'रेफ़रल रिवॉर्ड',
     'notify.referral.reward.body': 'आपको ₹{{amount}} राइड क्रेडिट मिला। एक दोस्त ने पहली गतिविधि पूरी की।',

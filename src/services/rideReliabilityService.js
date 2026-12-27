@@ -32,10 +32,10 @@ async function feesCfg() {
 
 function searchTimeoutMinFor(type, cfg) {
   const t = String(type || '').toUpperCase();
-  if (t === 'CITY_RIDE') return Math.max(3, Number(cfg.searchTimeoutMinCity) || Number(cfg.searchTimeoutMin) || 5);
+  // Live city + parcel match the passenger 1-minute searching sheet.
+  if (t === 'CITY_RIDE' || t === 'PARCEL') return 1;
   if (t === 'MULTI_CITY') return Math.max(4, Number(cfg.searchTimeoutMinMulti) || Number(cfg.searchTimeoutMin) || 8);
-  if (t === 'PARCEL') return Math.max(4, Number(cfg.searchTimeoutMinParcel) || Number(cfg.searchTimeoutMin) || 8);
-  return Math.max(3, Number(cfg.searchTimeoutMin) || 8);
+  return Math.max(1, Number(cfg.searchTimeoutMin) || 8);
 }
 
 function cancelFeeFor(ride, fees, { noShow = false } = {}) {
@@ -231,7 +231,8 @@ async function cancelWithFault(rideId, {
   if (io && updated) {
     const { presentRide, stripSecrets } = require('../lib/ridePresent');
     const forPassenger = await presentRide(updated, { hideStartPin: false });
-    const forPartner = stripSecrets(updated);
+    const { stripPartnerParcel } = require('./parcelMediaService');
+    const forPartner = stripPartnerParcel(stripSecrets(updated));
     io.to(`ride:${updated.id}`).emit('ride:updated', forPartner);
     if (updated.customer?.userId) io.to(`user:${updated.customer.userId}`).emit('ride:updated', forPassenger);
     if (updated.driver?.userId) io.to(`user:${updated.driver.userId}`).emit('ride:updated', forPartner);

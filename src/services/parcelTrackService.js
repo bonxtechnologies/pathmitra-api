@@ -5,10 +5,8 @@
 const prisma = require('../config/db');
 const { RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
 
-const ACTIVE_RIDE = ['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS'];
-const ACTIVE_BOOKING = ['CONFIRMED', 'BOARDED'];
-const HISTORY_RIDE = ['COMPLETED', 'CANCELLED', ...ACTIVE_RIDE];
-const HISTORY_BOOKING = ['COMPLETED', 'CANCELLED', ...ACTIVE_BOOKING];
+const ACTIVE_RIDE = ['IN_PROGRESS'];
+const ACTIVE_BOOKING = ['BOARDED'];
 
 function normalizePhone(raw) {
   const digits = String(raw || '').replace(/\D/g, '');
@@ -51,6 +49,9 @@ function presentCityForReceiver(ride) {
     ...rest,
     startPin: null,
     otp: null,
+    receiverDropPin: ride.receiverDropPin || null,
+    parcelPhotoUrls: ride.parcelPhotoUrls || [],
+    parcelVideoUrl: ride.parcelVideoUrl || null,
     parcelRole: 'receiver',
     // Soft-hide sender identity — keep first name only if present
     senderName: customer?.user?.name || null,
@@ -83,12 +84,19 @@ async function listIncomingCityParcels(user, { activeOnly = false } = {}) {
   const phone = userPhone(user);
   if (!phone || !user?.customer) return [];
 
-  const statuses = activeOnly ? ACTIVE_RIDE : HISTORY_RIDE;
   const rows = await prisma.ride.findMany({
     where: {
       type: 'PARCEL',
       receiverPhone: phone,
-      status: { in: statuses },
+      // Receiver sees the parcel only after the partner picks it up.
+      ...(activeOnly
+        ? { status: { in: ACTIVE_RIDE } }
+        : {
+            OR: [
+              { status: { in: ['IN_PROGRESS', 'COMPLETED'] } },
+              { status: 'CANCELLED', startedAt: { not: null } },
+            ],
+          }),
       // Exclude own sends (sender already sees via /mine)
       NOT: { customerId: user.customer.id },
     },
@@ -100,7 +108,15 @@ async function listIncomingCityParcels(user, { activeOnly = false } = {}) {
     orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
     take: activeOnly ? 5 : 40,
   });
-  return rows.map((r) => presentCityForReceiver(r));
+  const rideService = require('./rideService');
+  return Promise.all(
+    rows.map(async (r) => {
+      if (ACTIVE_RIDE.includes(r.status)) {
+        r.receiverDropPin = await rideService.ensureReceiverDropPin(r);
+      }
+      return presentCityForReceiver(r);
+    })
+  );
 }
 
 /**
@@ -110,12 +126,18 @@ async function listIncomingRouteParcels(user, { activeOnly = false } = {}) {
   const phone = userPhone(user);
   if (!phone || !user?.customer) return [];
 
-  const statuses = activeOnly ? ACTIVE_BOOKING : HISTORY_BOOKING;
   const rows = await prisma.routeBooking.findMany({
     where: {
       kind: 'PARCEL',
       receiverPhone: phone,
-      status: { in: statuses },
+      ...(activeOnly
+        ? { status: { in: ACTIVE_BOOKING } }
+        : {
+            OR: [
+              { status: { in: ['BOARDED', 'COMPLETED'] } },
+              { status: { in: ['CANCELLED', 'NO_SHOW'] }, boardedAt: { not: null } },
+            ],
+          }),
       NOT: { customerId: user.customer.id },
       source: { in: ['APP', 'CORRIDOR'] },
     },
@@ -161,6 +183,8 @@ async function listIncomingRouteParcels(user, { activeOnly = false } = {}) {
       paymentStatus: b.paymentStatus,
       parcelDesc: b.parcelDesc,
       parcelWeightKg: b.parcelWeightKg,
+      parcelPhotoUrls: b.parcelPhotoUrls || [],
+      parcelVideoUrl: b.parcelVideoUrl || null,
       receiverName: b.receiverName,
       receiverPhone: b.receiverPhone,
       receiverCode: ['CONFIRMED', 'BOARDED'].includes(bookStatus) ? b.receiverCode : null,

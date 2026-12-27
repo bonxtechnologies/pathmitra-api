@@ -20,6 +20,30 @@ function generateStartPin() {
   return String(1000 + Math.floor(Math.random() * 9000));
 }
 
+async function ensureReceiverDropPin(ride) {
+  const existing = storedStartPin({ startPin: ride?.receiverDropPin });
+  if (existing) return existing;
+  if (!ride?.id) return generateStartPin();
+  const pin = generateStartPin();
+  await prisma.ride.update({ where: { id: ride.id }, data: { receiverDropPin: pin } });
+  ride.receiverDropPin = pin;
+  return pin;
+}
+
+function assertReceiverDropPin(ride, submitted) {
+  const got = String(submitted || '').replace(/\D/g, '');
+  const want = storedStartPin({ startPin: ride?.receiverDropPin });
+  if (!want || got.length !== 4 || got !== want) {
+    const { appError } = require('../lib/i18n');
+    throw appError(
+      'RECEIVER_CODE_INVALID',
+      400,
+      null,
+      'Enter the 4-digit receiver code to complete delivery'
+    );
+  }
+}
+
 function storedStartPin(ride) {
   const raw = ride?.startPin;
   if (raw == null || !String(raw).trim()) return null;
@@ -280,6 +304,8 @@ function validateRidePayload(p) {
   if (p.type === 'PARCEL') {
     if (!String(p.parcelDesc || '').trim()) throw bad('Describe the parcel contents');
     if (p.dropLandmark != null) p.dropLandmark = String(p.dropLandmark).trim().slice(0, 80) || null;
+    p.parcelPhotoUrls = Array.isArray(p.parcelPhotoUrls) ? p.parcelPhotoUrls : [];
+    p.parcelVideoUrl = p.parcelVideoUrl || null;
     if (String(p.receiverName || '').trim()) {
       p.receiverName = String(p.receiverName).trim().slice(0, 60);
     }
@@ -361,6 +387,12 @@ async function createRide(customerId, payload) {
     include: { user: { include: { wallet: true } } },
   });
   if (!customer?.userId) throw bad('Customer not found', 404);
+  if (payload.type === 'PARCEL') {
+    const parcelMedia = require('./parcelMediaService');
+    const media = parcelMedia.parseIncomingMedia(payload, customer.userId);
+    payload.parcelPhotoUrls = media.photos;
+    payload.parcelVideoUrl = media.videoUrl;
+  }
   const duesService = require('./duesService');
   const dues = await duesService.assertPassengerClear(customer.userId);
   const balance = dues.balance;
@@ -413,6 +445,9 @@ async function createRide(customerId, payload) {
       receiverName: payload.type === 'PARCEL' ? payload.receiverName : null,
       receiverPhone: payload.type === 'PARCEL' ? payload.receiverPhone : null,
       dropLandmark: payload.type === 'PARCEL' ? payload.dropLandmark || null : null,
+      parcelPhotoUrls: payload.type === 'PARCEL' ? payload.parcelPhotoUrls : [],
+      parcelVideoUrl: payload.type === 'PARCEL' ? payload.parcelVideoUrl : null,
+      receiverDropPin: payload.type === 'PARCEL' ? generateStartPin() : null,
       estimatedFare,
       tipAmt,
       distanceKm: estimate.distanceKm,
@@ -919,6 +954,8 @@ module.exports = {
   dispatchZoneOf,
   generateStartPin,
   startPinOf,
+  ensureReceiverDropPin,
+  assertReceiverDropPin,
   ensureStartPin,
   assertStartPin,
   assertParcelPaidToStart,

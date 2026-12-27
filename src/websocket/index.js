@@ -92,16 +92,32 @@ async function setupWebsocket(httpServer, app) {
         if (!ride) return;
         const customerUserId = ride.customer?.userId;
         const driverUserId = ride.driver?.userId;
+        const parcelTrackService = require('../services/parcelTrackService');
+        const user = await authCache.getUser(socket.userId);
+        const isReceiver = parcelTrackService.isCityParcelReceiver(ride, user);
+        const receiverReady =
+          isReceiver &&
+          (ride.status === 'IN_PROGRESS' ||
+            ride.status === 'COMPLETED' ||
+            (ride.status === 'CANCELLED' && ride.startedAt));
         const allowed =
           socket.userId === customerUserId ||
           socket.userId === driverUserId ||
+          receiverReady ||
           socket.adminPerms.some((p) => ['rides.view', 'safety.view'].includes(p));
         if (!allowed) return;
-        socket.join(`ride:${rideId}`);
+        // Receiver joins a location-only room so partner-presented ride:updated stays off their map
+        if (receiverReady && socket.userId !== customerUserId && socket.userId !== driverUserId) {
+          socket.join(`ride:${rideId}:loc`);
+        } else {
+          socket.join(`ride:${rideId}`);
+        }
         // Snapshot so late subscribers (passenger opened ActiveRide after auto-dispatch) catch ASSIGNED
         const { presentRide } = require('../lib/ridePresent');
         const hideStartPin = socket.userId !== customerUserId;
-        socket.emit('ride:updated', await presentRide(ride, { hideStartPin }));
+        const asPartner = socket.userId === driverUserId;
+        const asReceiver = Boolean(receiverReady && hideStartPin && !asPartner);
+        socket.emit('ride:updated', await presentRide(ride, { hideStartPin, asPartner, asReceiver }));
         const last = await locationStore.getRideLocation(rideId);
         if (last) {
           socket.emit('ride:location', {
@@ -169,6 +185,23 @@ async function setupWebsocket(httpServer, app) {
             select: { id: true },
           });
           allowed = Boolean(booking);
+        }
+        if (!allowed) {
+          const user = await authCache.getUser(socket.userId);
+          const phone = require('../services/parcelTrackService').normalizePhone(user?.phone);
+          if (phone) {
+            const incoming = await prisma.routeBooking.findFirst({
+              where: {
+                tripId: trip.id,
+                kind: 'PARCEL',
+                status: 'BOARDED',
+                receiverPhone: phone,
+                NOT: { customer: { userId: socket.userId } },
+              },
+              select: { id: true },
+            });
+            allowed = Boolean(incoming);
+          }
         }
         if (!allowed) return;
         socket.join(`routeTrip:${trip.id}`);

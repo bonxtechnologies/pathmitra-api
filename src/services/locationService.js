@@ -142,7 +142,7 @@ async function ingestPartnerLocation(driver, { lat, lng, heading, speed, rideId:
     }
 
     if (io) {
-      io.to(`ride:${rideId}`).emit('ride:location', {
+      const locPayload = {
         rideId,
         lat,
         lng,
@@ -150,7 +150,9 @@ async function ingestPartnerLocation(driver, { lat, lng, heading, speed, rideId:
         speed,
         polyline: prevLive?.legPolyline || null,
         at: new Date().toISOString(),
-      });
+      };
+      io.to(`ride:${rideId}`).emit('ride:location', locPayload);
+      io.to(`ride:${rideId}:loc`).emit('ride:location', locPayload);
     }
 
     refreshRideLegPolyline(rideId, lat, lng, io).catch((e) =>
@@ -283,7 +285,7 @@ async function refreshRideLegPolyline(rideId, lat, lng, io) {
   });
 
   if (io && polyline) {
-    io.to(`ride:${rideId}`).emit('ride:location', {
+    const locPayload = {
       rideId,
       lat,
       lng,
@@ -292,7 +294,9 @@ async function refreshRideLegPolyline(rideId, lat, lng, io) {
       polyline,
       legTo,
       at: new Date().toISOString(),
-    });
+    };
+    io.to(`ride:${rideId}`).emit('ride:location', locPayload);
+    io.to(`ride:${rideId}:loc`).emit('ride:location', locPayload);
   }
 }
 

@@ -1,0 +1,8 @@
+-- AlterTable
+ALTER TABLE "Ride" ADD COLUMN IF NOT EXISTS "parcelPhotoUrls" TEXT[] DEFAULT ARRAY[]::TEXT[];
+ALTER TABLE "Ride" ADD COLUMN IF NOT EXISTS "parcelVideoUrl" TEXT;
+ALTER TABLE "Ride" ADD COLUMN IF NOT EXISTS "receiverDropPin" TEXT;
+
+-- AlterTable
+ALTER TABLE "RouteBooking" ADD COLUMN IF NOT EXISTS "parcelPhotoUrls" TEXT[] DEFAULT ARRAY[]::TEXT[];
+ALTER TABLE "RouteBooking" ADD COLUMN IF NOT EXISTS "parcelVideoUrl" TEXT;

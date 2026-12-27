@@ -95,23 +95,32 @@ async function dashboard(userId) {
   };
 }
 
-async function listFriends(userId, status = 'ALL') {
+async function listFriends(userId, status = 'ALL', { limit, offset } = {}) {
   const where = { referrerId: userId };
   if (status === 'PENDING' || status === 'COMPLETED') where.status = status;
-  const rows = await prisma.referral.findMany({
-    where,
-    orderBy: { createdAt: 'desc' },
-    take: 100,
-    include: { referee: { select: { id: true, name: true, phone: true } } },
-  });
-  const [all, completed, pending] = await Promise.all([
+  const paged = limit != null || offset != null;
+  const take = paged ? Math.min(50, Math.max(1, Number(limit) || 20)) : 100;
+  const skip = paged ? Math.max(0, Number(offset) || 0) : 0;
+  const [rows, all, completed, pending] = await Promise.all([
+    prisma.referral.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take,
+      skip,
+      include: { referee: { select: { id: true, name: true, phone: true } } },
+    }),
     prisma.referral.count({ where: { referrerId: userId } }),
     prisma.referral.count({ where: { referrerId: userId, status: 'COMPLETED' } }),
     prisma.referral.count({ where: { referrerId: userId, status: 'PENDING' } }),
   ]);
+  const totalCount = status === 'PENDING' ? pending : status === 'COMPLETED' ? completed : all;
   return {
     counts: { all, completed, pending },
     friends: rows.map(publicFriend),
+    limit: take,
+    offset: skip,
+    totalCount,
+    hasMore: skip + rows.length < totalCount,
   };
 }
 

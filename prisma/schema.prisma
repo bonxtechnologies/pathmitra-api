@@ -520,6 +520,12 @@ model Ride {
   receiverPhone   String?
   /// Optional house / building note appended to drop context
   dropLandmark    String?
+  /// Sender parcel photos (1–4 opaque storage refs). Hidden from the partner.
+  parcelPhotoUrls String[]  @default([])
+  /// Sender parcel video (opaque storage ref, max 15s). Hidden from the partner.
+  parcelVideoUrl  String?
+  /// 4-digit drop OTP shown to the receiver; partner enters it to complete a city parcel
+  receiverDropPin String?
   estimatedFare   Float?
   /// Extra ₹ passenger adds while searching for higher partner acceptance (folded into estimatedFare)
   tipAmt          Float      @default(0)
@@ -1186,6 +1192,8 @@ model RouteBooking {
   receiverName   String?
   receiverPhone  String?
   receiverCode   String?
+  parcelPhotoUrls String[] @default([])
+  parcelVideoUrl  String?
   paymentMethod  String             @default("WALLET")
   /// HELD → RELEASED (to partner) or REFUNDED
   paymentStatus  String             @default("HELD")

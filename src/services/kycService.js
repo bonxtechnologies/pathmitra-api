@@ -109,6 +109,8 @@ async function submitKyc(driverId, payload) {
     });
   }
 
+  await assertSubmitDocs(driverId);
+
   return prisma.driver.update({
     where: { id: driverId },
     data: {
@@ -118,6 +120,59 @@ async function submitKyc(driverId, payload) {
     },
     include: { kycDocuments: true, user: true, vehicles: { include: { category: true } } },
   });
+}
+
+function parseRemark(remarks, key) {
+  const part = String(remarks || '')
+    .split(';')
+    .map((p) => p.trim())
+    .find((p) => p.startsWith(`${key}|`));
+  return part ? part.slice(key.length + 1).trim() : '';
+}
+
+function vehicleTypeFromDriver(driver) {
+  const docs = driver?.kycDocuments || [];
+  const rc = docs.find((d) => d.docType === 'RC');
+  const fromRemarks = parseRemark(rc?.remarks, 'VEHICLE_TYPE').toLowerCase();
+  if (fromRemarks) return fromRemarks;
+  const vehicle = (driver?.vehicles || []).find((v) => v.isActive) || driver?.vehicles?.[0];
+  return String(vehicle?.category?.slug || vehicle?.category?.name || '')
+    .trim()
+    .toLowerCase();
+}
+
+function isCarOrBusType(vehicleType) {
+  const type = String(vehicleType || '')
+    .trim()
+    .toLowerCase();
+  if (!type || /e-?rick/.test(type)) return false;
+  return type === 'car' || type === 'bus' || type.includes('bus') || type.includes('car') || type.includes('cab');
+}
+
+function hasDocFile(docs, type) {
+  return (docs || []).some((d) => d.docType === type && d.fileUrl);
+}
+
+async function assertSubmitDocs(driverId) {
+  const driver = await prisma.driver.findUnique({
+    where: { id: driverId },
+    include: { kycDocuments: true, vehicles: { include: { category: true } } },
+  });
+  if (!driver) throw Object.assign(new Error('Driver not found'), { status: 404 });
+  const docs = driver.kycDocuments || [];
+  if (!hasDocFile(docs, 'SELFIE')) {
+    throw Object.assign(new Error('Take a live selfie to continue'), { status: 400, code: 'SELFIE_REQUIRED' });
+  }
+  if (!isCarOrBusType(vehicleTypeFromDriver(driver))) return;
+  if (!hasDocFile(docs, 'INSURANCE')) {
+    throw Object.assign(new Error('Insurance is required for car and bus'), {
+      status: 400,
+      code: 'INSURANCE_REQUIRED',
+    });
+  }
+  if (!hasDocFile(docs, 'PUC')) {
+    throw Object.assign(new Error('PUC is required for car and bus'), { status: 400, code: 'PUC_REQUIRED' });
+  }
 }
 
 const REUPLOAD_DOC_LABELS = {
