@@ -3,6 +3,7 @@ const prisma = require('../config/db');
 const fares = require('../lib/fares');
 const routeService = require('./routeService');
 const { PASSENGER_PUBLIC, RIDE_PUBLIC_INCLUDE } = require('../lib/publicShapes');
+const { parseGuestRider } = require('../lib/guestRider');
 
 const ACTIVE_STATUSES = ['ASSIGNED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS'];
 
@@ -216,6 +217,12 @@ async function estimateFare(payload) {
     err.status = 400;
     throw err;
   }
+  if (String(category.slug || '').toLowerCase().includes('truck')) {
+    const err = new Error('Trucks are booked as whole-vehicle transport');
+    err.status = 400;
+    err.code = 'TRUCK_CHARTER_ONLY';
+    throw err;
+  }
 
   const personal = isPersonalPayload(payload);
   const straightKm = haversineKm(pickupLat, pickupLng, dropLat, dropLng);
@@ -314,6 +321,10 @@ function validateRidePayload(p) {
       if (!PHONE_RE.test(phone)) throw bad('Enter a valid 10-digit receiver phone');
       p.receiverPhone = phone;
     }
+  } else {
+    const rider = parseGuestRider(p);
+    p.riderName = rider.riderName;
+    p.riderPhone = rider.riderPhone;
   }
 }
 
@@ -444,6 +455,8 @@ async function createRide(customerId, payload) {
       parcelWeightKg: payload.parcelWeightKg != null ? Number(payload.parcelWeightKg) : null,
       receiverName: payload.type === 'PARCEL' ? payload.receiverName : null,
       receiverPhone: payload.type === 'PARCEL' ? payload.receiverPhone : null,
+      riderName: payload.type === 'PARCEL' ? null : payload.riderName || null,
+      riderPhone: payload.type === 'PARCEL' ? null : payload.riderPhone || null,
       dropLandmark: payload.type === 'PARCEL' ? payload.dropLandmark || null : null,
       parcelPhotoUrls: payload.type === 'PARCEL' ? payload.parcelPhotoUrls : [],
       parcelVideoUrl: payload.type === 'PARCEL' ? payload.parcelVideoUrl : null,

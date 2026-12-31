@@ -80,11 +80,11 @@ async function createPrepaidOrder(userId, amount, purpose, referenceId, payload 
   return { ...checkoutPayload(updated), needsPayment: true };
 }
 
-async function postPrepaidCapture(tx, { bookingId, fare, code }) {
+async function postPrepaidCapture(tx, { bookingId, fare, code, ref }) {
   const amount = round2(fare);
   if (!(amount > 0)) return;
   await ledger.postJournal(tx, {
-    reference: `RB_UPI:${bookingId}`,
+    reference: `RB_UPI:${ref || bookingId}`,
     kind: 'ROUTE_PREPAID',
     memo: `Prepaid UPI ${code || bookingId}`,
     lines: [

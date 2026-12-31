@@ -169,7 +169,8 @@ router.post('/', authenticate, requireRoles('CUSTOMER'), idempotency(true), asyn
         parcelWeightKg: ride.parcelWeightKg,
         fromCity: ride.fromCity,
         toCity: ride.toCity,
-        customer: { user: { name: ride.customer?.user?.name || null } },
+        customer: { user: { name: ride.riderName || ride.customer?.user?.name || null } },
+        riderName: ride.riderName || null,
       });
     }
     return success(
@@ -527,7 +528,8 @@ router.post('/:id/boost', authenticate, requireRoles('CUSTOMER'), async (req, re
         parcelWeightKg: ride.parcelWeightKg,
         fromCity: ride.fromCity,
         toCity: ride.toCity,
-        customer: { user: { name: ride.customer?.user?.name || null } },
+        customer: { user: { name: ride.riderName || ride.customer?.user?.name || null } },
+        riderName: ride.riderName || null,
       });
       io.to(`user:${req.user.id}`).emit('ride:search', {
         rideId: ride.id,

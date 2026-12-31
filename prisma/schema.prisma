@@ -518,6 +518,9 @@ model Ride {
   parcelWeightKg  Float?
   receiverName    String?
   receiverPhone   String?
+  /// Person travelling when the booker booked for someone else. Null = the account holder.
+  riderName       String?
+  riderPhone      String?
   /// Optional house / building note appended to drop context
   dropLandmark    String?
   /// Sender parcel photos (1–4 opaque storage refs). Hidden from the partner.
@@ -1175,6 +1178,20 @@ model RouteBooking {
   charterExclusive Boolean          @default(false)
   /// Passenger requested return on the same vehicle (fare ×2 at book time).
   roundTrip      Boolean            @default(false)
+  /// Whole-vehicle charter: when the passenger wants the vehicle at pickup.
+  requestedPickupAt DateTime?
+  /// Charter deposit percent of charged fare (20 min, 100 = paid in full). 0 = legacy full prepaid.
+  depositPct     Float              @default(0)
+  /// Amount already collected (deposit + later remainder).
+  amountPaid     Float              @default(0)
+  /// Remaining fare after booking. 0 = fully paid.
+  amountDue      Float              @default(0)
+  /// WALLET | UPI | CASH | UPI_QR when the remainder was collected
+  balanceMethod  String?
+  /// Razorpay pay_… for a later remainder UPI (deposit may have its own razorpayPaymentId)
+  balanceRazorpayPaymentId String?
+  /// Optional cargo note for truck / goods charter
+  cargoNote      String?
   /// SEAT (default) | STANDING (bus only — travel without reserved seat)
   accommodation  String             @default("SEAT")
   fromSeq        Int
@@ -1191,6 +1208,9 @@ model RouteBooking {
   parcelWeightKg Float?
   receiverName   String?
   receiverPhone  String?
+  /// Person travelling when the booker booked for someone else. Null = the account holder.
+  riderName      String?
+  riderPhone     String?
   receiverCode   String?
   parcelPhotoUrls String[] @default([])
   parcelVideoUrl  String?
@@ -1298,6 +1318,9 @@ model CorridorRequest {
   dropLat       Float?
   dropLng       Float?
   dropLabel     String?
+  /// Person travelling when the booker booked for someone else. Copied onto the booking on accept.
+  riderName     String?
+  riderPhone    String?
   message       String?
   /// SEAT_UNAVAILABLE | STANDING_UNAVAILABLE | OTHER — set when partner declines
   rejectCode    String?

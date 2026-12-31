@@ -19,7 +19,9 @@ function presentOffer(ride, extra = {}) {
   return {
     ...clean,
     ...extra,
-    customer: { user: { name: ride.customer?.user?.name || null } },
+    customer: { user: { name: ride.riderName || ride.customer?.user?.name || null } },
+    riderName: ride.riderName || null,
+    riderPhone: undefined,
     receiverPhone: undefined,
     parcelDesc: undefined,
     parcelPhotoUrls: undefined,

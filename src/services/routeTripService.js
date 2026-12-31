@@ -121,7 +121,126 @@ function parcelFare(stretchKm, weightKg, s) {
   return Math.round(Number(s.parcelBase) + w * Number(s.parcelPerKg) + stretchKm * Number(s.parcelPerKm));
 }
 
+const FLEX_PARCEL_SLUGS = ['bike', 'scooter', 'auto', 'e-rick', 'erick', 'erickshaw'];
+const FIXED_PARCEL_SLUGS = new Set(['car', 'taxi', 'cab', 'bus']);
+
+function isFlexibleParcelCategory(slug, s) {
+  const key = String(slug || '').toLowerCase();
+  if (!key || FIXED_PARCEL_SLUGS.has(key) || key.includes('bus')) return false;
+  const list = (s?.flexiblePinCategories || FLEX_PARCEL_SLUGS).map((x) => String(x).toLowerCase());
+  return list.includes(key) || key.includes('bike') || key.includes('auto') || key.includes('rick') || key.includes('scooter');
+}
+
+function parcelFreeDetourKm(s) {
+  const n = Number(s?.parcelFreeDetourKm);
+  return Number.isFinite(n) && n >= 0 ? n : 0.5;
+}
+
+function parcelDetourMaxKm(s) {
+  const n = Number(s?.parcelDetourMaxKm);
+  if (Number.isFinite(n) && n > 0) return n;
+  return Number(s?.flexiblePinRadiusKm) || 3;
+}
+
+/** Match radius: bike/auto parcel up to detour max; car/bus stay on boarding-stop radius. */
+function parcelMatchRadiusKm(slug, s) {
+  if (isFlexibleParcelCategory(slug, s)) return parcelDetourMaxKm(s);
+  return Number(s?.boardRadiusKm) || 8;
+}
+
+/**
+ * Bike/auto: first parcelFreeDetourKm of pickup and drop walk is included.
+ * Extra km on either side is billed as a round-trip detour at parcelPerKm.
+ * Beyond parcelDetourMaxKm the trip is not offered.
+ * Car/bus stay stop-based — no detour surcharge.
+ */
+function parcelDetourCharge({ walkA, walkB, categorySlug, s }) {
+  const freeKm = parcelFreeDetourKm(s);
+  const maxKm = parcelDetourMaxKm(s);
+  const a = Math.max(0, Number(walkA) || 0);
+  const b = Math.max(0, Number(walkB) || 0);
+  if (!isFlexibleParcelCategory(categorySlug, s)) {
+    return { flexible: false, freeKm, maxKm, extraKm: 0, extraFare: 0, offered: true };
+  }
+  if (a > maxKm || b > maxKm) {
+    return { flexible: true, freeKm, maxKm, extraKm: 0, extraFare: 0, offered: false };
+  }
+  const extraKm = Math.max(0, a - freeKm) + Math.max(0, b - freeKm);
+  const extraFare = extraKm > 0 ? Math.round(extraKm * 2 * (Number(s?.parcelPerKm) || 0.6)) : 0;
+  return {
+    flexible: true,
+    freeKm,
+    maxKm,
+    extraKm: Number(extraKm.toFixed(2)),
+    extraFare,
+    offered: true,
+  };
+}
+
+function quotedParcelFare(stretchKm, weightKg, detour, s) {
+  return parcelFare(stretchKm, weightKg, s) + (Number(detour?.extraFare) || 0);
+}
+
 const round2 = (n) => Number(Number(n || 0).toFixed(2));
+const CHARTER_DEPOSIT_PCT = 20;
+
+function isTruckSlug(slug) {
+  return String(slug || '').toLowerCase().includes('truck');
+}
+
+function isTruckTrip(trip) {
+  const slug = String(trip?.vehicle?.category?.slug || trip?.vehicle?.categorySlug || '').toLowerCase();
+  const name = String(trip?.vehicle?.category?.name || trip?.vehicle?.category || '').toLowerCase();
+  return isTruckSlug(slug) || name.includes('truck');
+}
+
+/** Amount the passenger has actually paid. Legacy rows with 0 paid + HELD count as full fare. */
+function charterPaid(booking) {
+  const paid = Number(booking?.amountPaid) || 0;
+  if (paid > 0) return round2(paid);
+  if (['HELD', 'RELEASED', 'OFFLINE'].includes(String(booking?.paymentStatus || ''))) {
+    return round2(booking?.fare);
+  }
+  return 0;
+}
+
+function charterDue(booking) {
+  const due = Number(booking?.amountDue);
+  if (Number.isFinite(due) && due > 0) return round2(due);
+  if (Number(booking?.depositPct) > 0) {
+    return Math.max(0, round2(Number(booking.fare || 0) - charterPaid(booking)));
+  }
+  return 0;
+}
+
+function charterFullyPaid(booking) {
+  return charterDue(booking) <= 0.009;
+}
+
+function charterMoneyView(booking) {
+  const fare = round2(booking?.fare);
+  const paid = charterPaid(booking);
+  const due = charterDue(booking);
+  const fullyPaid = due <= 0.009;
+  return {
+    depositPct: Number(booking?.depositPct) || 0,
+    amountPaid: paid,
+    amountDue: due,
+    balanceMethod: booking?.balanceMethod || null,
+    cargoNote: booking?.cargoNote || null,
+    fullyPaid,
+    receiptReady:
+      fullyPaid && !['CANCELLED', 'WAITLIST', 'PENDING_PAYMENT'].includes(String(booking?.status || '')),
+    fare,
+  };
+}
+
+function charterChargeNow(fare, payPlan) {
+  const total = Math.max(0, round2(fare));
+  if (String(payPlan || '').toUpperCase() === 'FULL') return total;
+  const deposit = Math.max(1, round2((total * CHARTER_DEPOSIT_PCT) / 100));
+  return Math.min(total, deposit);
+}
 
 // ---------- Capacity ----------
 
@@ -390,6 +509,37 @@ async function bookPostpaidDues(tx, trip, booking) {
 /** Partner earning for a wallet-held booking (idempotent by reference). */
 async function releaseTx(tx, trip, booking, keep = booking.fare) {
   if (['RELEASED', 'REFUNDED', 'CANCELLED'].includes(booking.paymentStatus)) return;
+  // Charter remainder still unpaid — keep the deposit held until the fare is fully paid.
+  if (booking.charterExclusive && charterDue(booking) > 0.009 && keep === booking.fare) return;
+  if (booking.charterExclusive && String(booking.balanceMethod || '').toUpperCase() === 'CASH' && keep === booking.fare) {
+    const fare = round2(booking.fare);
+    let pct = Number(booking.commissionPct) || 0;
+    if (!(pct > 0)) {
+      const s = await settingsService.get('routeTrips');
+      pct = Number(s.commissionPct) || 0;
+    }
+    const deposit = Number(booking.depositPct) >= 100
+      ? fare
+      : round2(fare * Math.min(100, Number(booking.depositPct) || CHARTER_DEPOSIT_PCT) / 100);
+    const cashRemainder = round2(Math.max(0, fare - deposit));
+    const commission = round2(fare * pct / 100);
+    // Partner already holds the cash remainder; platform pays (or takes) the rest of earning from the deposit hold.
+    const fromHold = round2(fare * (1 - pct / 100) - cashRemainder);
+    if (fromHold !== 0) {
+      await walletTx(tx, trip.driver.userId, fromHold, {
+        type: fromHold > 0 ? 'EARNING' : 'COMMISSION',
+        reference: fromHold > 0 ? `RBE:${booking.id}` : `RBC:${booking.id}`,
+        notes: `Route trip ${trip.tripNumber} · ${booking.code}`,
+        driverId: trip.driverId,
+        allowNegative: fromHold < 0,
+      });
+    }
+    if (commission > 0) {
+      await ledger.postBookingCommission(tx, { bookingId: booking.id, code: booking.code, commissionAmt: commission });
+    }
+    await tx.routeBooking.update({ where: { id: booking.id }, data: { paymentStatus: 'RELEASED' } });
+    return;
+  }
   if (booking.paymentStatus === 'OFFLINE') {
     // Roadside cash: partner already holds the fare, same as city cash — take commission only.
     let pct = Number(booking.commissionPct) || 0;
@@ -440,17 +590,22 @@ async function settleCompletedBooking(tx, trip, booking) {
 }
 
 function bookingPaymentStatus(booking) {
+  const due = charterDue(booking);
+  const charterOpen = Boolean(booking.charterExclusive) && due > 0.009;
   return {
     bookingId: booking.id,
     code: booking.code,
-    paymentMethod: booking.paymentMethod,
-    paymentStatus: booking.paymentStatus === 'RELEASED' ? 'PAID' : booking.paymentStatus,
-    paidVia: booking.paymentStatus === 'RELEASED'
-      ? (booking.razorpayPaymentId
+    paymentMethod: charterOpen ? 'CASH' : booking.paymentMethod,
+    paymentStatus: charterOpen ? 'PENDING' : booking.paymentStatus === 'RELEASED' ? 'PAID' : booking.paymentStatus,
+    paidVia: !charterOpen && (booking.paymentStatus === 'RELEASED' || (booking.charterExclusive && due <= 0.009))
+      ? (booking.balanceMethod || (booking.razorpayPaymentId
         ? 'UPI'
-        : String(booking.paymentMethod).toUpperCase() === 'UPI' ? 'UPI_QR' : String(booking.paymentMethod).toUpperCase() === 'WALLET' ? 'WALLET' : 'CASH')
+        : String(booking.paymentMethod).toUpperCase() === 'UPI' ? 'UPI_QR' : String(booking.paymentMethod).toUpperCase() === 'WALLET' ? 'WALLET' : 'CASH'))
       : null,
-    amount: round2(booking.fare),
+    amount: round2(charterOpen ? due : booking.fare),
+    amountPaid: charterPaid(booking),
+    amountDue: due,
+    fare: round2(booking.fare),
     commissionPct: booking.commissionPct,
     breakdown: [{ key: 'trip', amount: round2(booking.fare) }],
   };
@@ -466,6 +621,12 @@ async function loadCollectBooking(bookingId, driverId) {
   });
   if (!booking || booking.trip.driverId !== driverId) throw bad('Booking not found', 404);
   if (booking.source === 'OFFLINE' || !booking.customerId) throw bad('Offline seats need no app collection');
+  if (booking.charterExclusive) {
+    if (!['CONFIRMED', 'BOARDED', 'COMPLETED'].includes(booking.status)) {
+      throw bad('This booking is not open for collection', 409);
+    }
+    return booking;
+  }
   if (!['CASH', 'UPI'].includes(String(booking.paymentMethod || '').toUpperCase())) {
     throw bad('This booking was paid from the passenger wallet');
   }
@@ -524,9 +685,38 @@ function bookingQrResponse(booking, payment) {
 }
 
 /** Partner confirms cash collected after drop (commission dues already booked). */
+async function markCharterBalancePaid(booking, { method, razorpayPaymentId = null } = {}) {
+  const fare = round2(booking.fare);
+  const updated = await prisma.routeBooking.update({
+    where: { id: booking.id },
+    data: {
+      amountPaid: fare,
+      amountDue: 0,
+      balanceMethod: method,
+      ...(razorpayPaymentId ? { balanceRazorpayPaymentId: razorpayPaymentId } : {}),
+    },
+  });
+  const trip = await prisma.routeTrip.findUnique({
+    where: { id: booking.tripId },
+    include: { driver: true, bookings: true },
+  });
+  if (trip && ['COMPLETED'].includes(updated.status) && trip.status === 'COMPLETED') {
+    await prisma.$transaction(async (tx) => {
+      await releaseTx(tx, trip, updated);
+    });
+  }
+  return updated;
+}
+
 async function confirmBookingCash(user, bookingId) {
   if (!user.driver) throw bad('Partner profile required', 403);
   const booking = await loadCollectBooking(bookingId, user.driver.id);
+  if (booking.charterExclusive) {
+    if (charterDue(booking) <= 0.009) return bookingPaymentStatus(booking);
+    await closeBookingQrs(booking.id);
+    const updated = await markCharterBalancePaid(booking, { method: 'CASH' });
+    return bookingPaymentStatus(updated);
+  }
   if (booking.paymentStatus === 'RELEASED') return bookingPaymentStatus(booking);
   if (booking.paymentStatus !== 'PENDING') throw bad('Nothing to collect for this booking', 409);
   const paidQr = await prisma.payment.findFirst({
@@ -558,9 +748,13 @@ async function confirmBookingCash(user, bookingId) {
 async function createBookingCollectQr(user, bookingId) {
   if (!user.driver) throw bad('Partner profile required', 403);
   const booking = await loadCollectBooking(bookingId, user.driver.id);
-  if (booking.paymentStatus === 'RELEASED') return { ...bookingPaymentStatus(booking), alreadyPaid: true };
-  if (booking.paymentStatus !== 'PENDING') throw bad('Nothing to collect for this booking', 409);
-  const amount = round2(booking.fare);
+  if (booking.charterExclusive) {
+    if (charterDue(booking) <= 0.009) return { ...bookingPaymentStatus(booking), alreadyPaid: true };
+  } else {
+    if (booking.paymentStatus === 'RELEASED') return { ...bookingPaymentStatus(booking), alreadyPaid: true };
+    if (booking.paymentStatus !== 'PENDING') throw bad('Nothing to collect for this booking', 409);
+  }
+  const amount = round2(booking.charterExclusive ? charterDue(booking) : booking.fare);
   if (amount < 1) throw bad('Nothing to collect for this booking');
 
   const reusable = await prisma.payment.findFirst({
@@ -644,6 +838,27 @@ async function settleBookingQrPayment(payment, razorpayPaymentId) {
       await bookPostpaidDues(tx, trip, booking);
     }
 
+    if (booking.charterExclusive && charterDue(booking) > 0.009) {
+      const fare = round2(booking.fare);
+      await tx.routeBooking.update({
+        where: { id: booking.id },
+        data: {
+          amountPaid: fare,
+          amountDue: 0,
+          balanceMethod: 'UPI_QR',
+          balanceRazorpayPaymentId: razorpayPaymentId || null,
+        },
+      });
+      return {
+        settled: true,
+        charterBalance: true,
+        bookingId: booking.id,
+        code: booking.code,
+        userId: payment.userId,
+        amount: payment.amount,
+      };
+    }
+
     const marked = await tx.routeBooking.updateMany({
       where: { id: booking.id, paymentStatus: 'PENDING' },
       data: { paymentStatus: 'RELEASED' },
@@ -668,6 +883,16 @@ async function settleBookingQrPayment(payment, razorpayPaymentId) {
       vehicleCategory: booking.trip.vehicle?.category?.name || booking.trip.vehicle?.category?.slug || null,
     };
   });
+
+  if (result.charterBalance && result.bookingId) {
+    const booking = await prisma.routeBooking.findUnique({ where: { id: result.bookingId } });
+    const trip = booking
+      ? await prisma.routeTrip.findUnique({ where: { id: booking.tripId }, include: { driver: true } })
+      : null;
+    if (booking && trip && booking.status === 'COMPLETED' && trip.status === 'COMPLETED') {
+      await prisma.$transaction((tx) => releaseTx(tx, trip, booking));
+    }
+  }
 
   if (result.refundCashRace) {
     const prepaid = require('./prepaidPayService');
@@ -1162,7 +1387,13 @@ function publicSettings(s) {
     commissionPct: s.commissionPct,
     allowPrivateVehicles: s.allowPrivateVehicles,
     refundRules: s.refundRules,
-    parcel: { base: s.parcelBase, perKg: s.parcelPerKg, perKm: s.parcelPerKm },
+    parcel: {
+      base: s.parcelBase,
+      perKg: s.parcelPerKg,
+      perKm: s.parcelPerKm,
+      freeDetourKm: parcelFreeDetourKm(s),
+      detourMaxKm: parcelDetourMaxKm(s),
+    },
     maxAskMarkupPct: Number(s.maxAskMarkupPct) || 0.1,
     flexiblePinRadiusKm: Number(s.flexiblePinRadiusKm) || 3,
     flexiblePinCategories: Array.isArray(s.flexiblePinCategories) ? s.flexiblePinCategories : ['bike', 'auto', 'e-rick'],
@@ -1656,6 +1887,8 @@ async function manifest(user, id) {
       bookingMode: safe.bookingMode || 'SHARED',
       charterExclusive: Boolean(safe.charterExclusive),
       roundTrip: Boolean(safe.roundTrip),
+      requestedPickupAt: safe.requestedPickupAt || null,
+      ...charterMoneyView(safe),
       accommodation: safe.accommodation || 'SEAT',
       seats: safe.seats,
       status: safe.status,
@@ -1666,13 +1899,14 @@ async function manifest(user, id) {
           ? 'Parcel'
           : safe.source === 'OFFLINE'
             ? 'Offline passenger'
-            : byId[safe.customerId]?.name || 'Passenger',
+            : safe.riderName || byId[safe.customerId]?.name || 'Passenger',
       phone:
         safe.kind === 'PARCEL'
           ? null
           : safe.source === 'OFFLINE'
             ? null
-            : byId[safe.customerId]?.phone || null,
+            : safe.riderPhone || byId[safe.customerId]?.phone || null,
+      riderPhone: safe.riderPhone || null,
       parcelDesc: undefined,
       parcelWeightKg: safe.parcelWeightKg,
       receiverName: undefined,
@@ -1683,7 +1917,10 @@ async function manifest(user, id) {
       paymentStatus: safe.paymentStatus,
       needsCollect:
         (safe.status === 'COMPLETED' && isPostpaidPending(safe)) ||
-        (safe.kind === 'PARCEL' && safe.status === 'CONFIRMED' && isPostpaidPending(safe)),
+        (safe.kind === 'PARCEL' && safe.status === 'CONFIRMED' && isPostpaidPending(safe)) ||
+        (Boolean(safe.charterExclusive) &&
+          charterDue(safe) > 0.009 &&
+          ['CONFIRMED', 'BOARDED', 'COMPLETED'].includes(safe.status)),
       selfie: rideSelfieService.routeGate(trip, b, safety),
     };
   };
@@ -1727,7 +1964,6 @@ async function search(user, q = {}) {
   const seats = Math.max(1, Math.min(MAX_SEATS_PER_BOOKING, Math.round(Number(q.seats) || 1)));
   const kind = q.kind === 'PARCEL' ? 'PARCEL' : 'SEAT';
   const weight = Number(q.weightKg) || 1;
-  const radius = Number(s.boardRadiusKm) || 8;
   const { start, end } = istDayRange(q.date);
   // Every search for the same day reads the same trips — cache them briefly and filter per passenger.
   // Seat counts may be a few seconds old here; book() re-checks them under the trip lock.
@@ -1754,6 +1990,8 @@ async function search(user, q = {}) {
   for (const t of trips) {
     // Women-only trips only appear for passengers who declared FEMALE
     if (t.womenOnly && passengerGender !== 'FEMALE') continue;
+    const slug = String(t.vehicle?.category?.slug || '').toLowerCase();
+    const radius = kind === 'PARCEL' ? parcelMatchRadiusKm(slug, s) : Number(s.boardRadiusKm) || 8;
     let best = null;
     for (const a of t.stops) {
       if (a.departedAt) continue;
@@ -1772,8 +2010,14 @@ async function search(user, q = {}) {
     if (boardAt < start || boardAt >= end || boardAt.getTime() < now + 5 * 60000) continue;
     if (kind === 'PARCEL' && !t.acceptParcels) continue;
     const avail = availability(t, best.a.seq, best.b.seq);
+    if (kind === 'PARCEL' && avail.parcelKgLeft < weight) continue;
     const stretchFare = best.b.fareFromStart - best.a.fareFromStart;
     const stretchKm = roadKm(best.a, best.b, s);
+    const detour = kind === 'PARCEL'
+      ? parcelDetourCharge({ walkA: best.walkA, walkB: best.walkB, categorySlug: slug, s })
+      : null;
+    if (kind === 'PARCEL' && detour && !detour.offered) continue;
+    const parcelTotal = kind === 'PARCEL' ? quotedParcelFare(stretchKm, weight, detour, s) : null;
     results.push({
       tripId: t.id,
       tripNumber: t.tripNumber,
@@ -1788,7 +2032,10 @@ async function search(user, q = {}) {
       durationMin: best.b.offsetMin - best.a.offsetMin,
       farePerSeat: stretchFare,
       fareStandingPerSpot: Math.round(stretchFare * (Number(s.standingFareFactor) || 0.7)),
-      fare: kind === 'PARCEL' ? parcelFare(stretchKm, weight, s) : stretchFare * seats,
+      fare: kind === 'PARCEL' ? parcelTotal : stretchFare * seats,
+      parcelFare: parcelTotal,
+      parcelDetourSurcharge: detour?.extraFare || 0,
+      parcelDetourKm: detour?.extraKm || 0,
       seatsTotal: t.seatsTotal,
       standingTotal: t.standingTotal || 0,
       isBus: isBusTrip(t),
@@ -1807,7 +2054,7 @@ async function search(user, q = {}) {
   return results.sort((x, y) => new Date(x.from.eta) - new Date(y.from.eta)).slice(0, 40);
 }
 
-async function tripForPassenger(user, id, { from, to, kind, weightKg } = {}) {
+async function tripForPassenger(user, id, { from, to, kind, weightKg, fromLat, fromLng, toLat, toLng } = {}) {
   const s = await settingsService.get('routeTrips');
   const t = await prisma.routeTrip.findUnique({
     where: { id },
@@ -1825,12 +2072,21 @@ async function tripForPassenger(user, id, { from, to, kind, weightKg } = {}) {
   const B = t.stops[b];
   const ratings = await partnerRatings([t.driverId]);
   const delayMin = effectiveDelayMin(t);
+  const slug = String(t.vehicle?.category?.slug || '').toLowerCase();
+  const walkA = Number.isFinite(Number(fromLat)) && A ? haversineKm(Number(fromLat), Number(fromLng), A.lat, A.lng) : 0;
+  const walkB = Number.isFinite(Number(toLat)) && B ? haversineKm(Number(toLat), Number(toLng), B.lat, B.lng) : 0;
+  const detour = kind === 'PARCEL'
+    ? parcelDetourCharge({ walkA, walkB, categorySlug: slug, s })
+    : null;
   const segment = A && B && b > a
     ? {
         fromSeq: a,
         toSeq: b,
         farePerSeat: B.fareFromStart - A.fareFromStart,
-        parcelFare: parcelFare(roadKm(A, B, s), weightKg || 1, s),
+        parcelFare: quotedParcelFare(roadKm(A, B, s), weightKg || 1, detour, s),
+        parcelBaseFare: parcelFare(roadKm(A, B, s), weightKg || 1, s),
+        parcelDetourSurcharge: detour?.extraFare || 0,
+        parcelDetourKm: detour?.extraKm || 0,
         ...availability(t, a, b),
         boardable: !A.departedAt && stopEta(A, delayMin).getTime() > Date.now() - 5 * 60000,
       }
@@ -1893,6 +2149,12 @@ async function book(user, tripId, body = {}) {
       body.instantWholeVehicle === '1');
   const roundTrip =
     body.roundTrip === true || body.roundTrip === 1 || body.roundTrip === '1';
+  let requestedPickupAt = null;
+  if (charterExclusive && body.requestedPickupAt) {
+    const at = new Date(body.requestedPickupAt);
+    if (Number.isNaN(at.getTime())) throw bad('Pickup time is invalid', 400, 'INVALID_PICKUP_TIME');
+    requestedPickupAt = at;
+  }
   const requestedBillable = Math.max(0, Math.round(Number(body.billableSeats) || 0));
   const fromSeq = Math.round(Number(body.fromSeq));
   const toSeq = Math.round(Number(body.toSeq));
@@ -1956,6 +2218,12 @@ async function book(user, tripId, body = {}) {
       }
     }
     if (kind === 'PARCEL' && !trip.acceptParcels) throw bad('This trip does not carry parcels');
+    if (isTruckTrip(trip) && kind === 'PARCEL') {
+      throw bad('Book this truck as whole-vehicle transport', 400, 'TRUCK_CHARTER_ONLY');
+    }
+    if (isTruckTrip(trip) && !(bookingMode === 'WHOLE_VEHICLE' && charterExclusive)) {
+      throw bad('Trucks are booked as exclusive whole-vehicle transport', 400, 'TRUCK_CHARTER_ONLY');
+    }
     if (trip.womenOnly && user.customer?.gender !== 'FEMALE') {
       throw bad('This trip is women-only. Set your gender to Female in Profile to book.', 403);
     }
@@ -2036,7 +2304,18 @@ async function book(user, tripId, body = {}) {
     const stretchKmOneWay = roadKm(A, B, s);
     let fare;
     if (kind === 'PARCEL') {
-      fare = parcelFare(stretchKmOneWay, parcel.weightKg, s);
+      const catSlug = String(trip.vehicle?.category?.slug || '').toLowerCase();
+      const pLat = Number(body.pickupLat ?? body.fromLat);
+      const pLng = Number(body.pickupLng ?? body.fromLng);
+      const dLat = Number(body.dropLat ?? body.toLat);
+      const dLng = Number(body.dropLng ?? body.toLng);
+      const walkA = Number.isFinite(pLat) && Number.isFinite(pLng) ? haversineKm(pLat, pLng, A.lat, A.lng) : 0;
+      const walkB = Number.isFinite(dLat) && Number.isFinite(dLng) ? haversineKm(dLat, dLng, B.lat, B.lng) : 0;
+      const detour = parcelDetourCharge({ walkA, walkB, categorySlug: catSlug, s });
+      if (!detour.offered) {
+        throw bad('Pickup or drop is too far from this route for a parcel handover', 400, 'PARCEL_DETOUR_TOO_FAR');
+      }
+      fare = quotedParcelFare(stretchKmOneWay, parcel.weightKg, detour, s);
     } else if (bookingMode === 'WHOLE_VEHICLE' && charterExclusive) {
       // Day-hire whole vehicle: category distance fare for billed km (×2 if round trip).
       const billKm = Math.max(0.5, stretchKmOneWay * (roundTrip ? 2 : 1));
@@ -2097,6 +2376,13 @@ async function book(user, tripId, body = {}) {
     const intendedStatus = status;
     if (prepaidUpi) status = 'PENDING_PAYMENT';
     const walletPay = !parcelPayAtHandover && pay === 'WALLET';
+    const charterDeposit = Boolean(charterExclusive);
+    const payPlan = String(body.payPlan || (body.payFull ? 'FULL' : 'DEPOSIT')).toUpperCase();
+    const chargeNow = charterDeposit ? charterChargeNow(fare, payPlan) : round2(fare);
+    const depositPct = charterDeposit ? (payPlan === 'FULL' ? 100 : CHARTER_DEPOSIT_PCT) : 0;
+    const cargoNote = charterDeposit && body.cargoNote
+      ? String(body.cargoNote).trim().slice(0, 200)
+      : null;
     if (parcelPayAtHandover && pay === 'WALLET') {
       let wallet = await tx.wallet.findUnique({ where: { userId: user.id } });
       if (!wallet) wallet = await tx.wallet.create({ data: { userId: user.id, balance: 0 } });
@@ -2127,6 +2413,7 @@ async function book(user, tripId, body = {}) {
         bookingMode,
         charterExclusive,
         roundTrip,
+        requestedPickupAt,
         accommodation,
         fromSeq,
         toSeq,
@@ -2137,6 +2424,14 @@ async function book(user, tripId, body = {}) {
         commissionPct: Number(s.commissionPct) || 0,
         status,
         boardingOtp: otp4(),
+        depositPct: parcelPayAtHandover ? 0 : depositPct,
+        amountPaid: walletPay ? chargeNow : 0,
+        amountDue: parcelPayAtHandover
+          ? 0
+          : walletPay
+            ? round2(Math.max(0, fare - chargeNow))
+            : round2(fare),
+        cargoNote,
         ...(kind === 'PARCEL' && {
           parcelDesc: String(parcel.desc).trim().slice(0, 120),
           parcelWeightKg: Number(parcel.weightKg),
@@ -2151,7 +2446,7 @@ async function book(user, tripId, body = {}) {
       },
     });
     if (walletPay) {
-      await walletTx(tx, user.id, -fare, {
+      await walletTx(tx, user.id, -chargeNow, {
         type: 'RIDE_DEBIT',
         reference: `RB:${booking.id}`,
         notes:
@@ -2176,20 +2471,25 @@ async function book(user, tripId, body = {}) {
       intendedStatus,
       joinWaitlist: Boolean(body.joinWaitlist),
       couponId,
+      chargeNow,
+      payPlan: charterDeposit ? payPlan : 'FULL',
     };
   });
 
   if (result.booking.status === 'PENDING_PAYMENT') {
     const prepaid = require('./prepaidPayService');
+    const chargeNow = round2(result.chargeNow || result.booking.fare);
     const order = await prepaid.createPrepaidOrder(
       user.id,
-      result.booking.fare,
+      chargeNow,
       prepaid.ROUTE_PREPAID,
       result.booking.id,
       {
         intendedStatus: result.intendedStatus,
         joinWaitlist: result.joinWaitlist,
         couponId: result.couponId || null,
+        chargeNow,
+        payPlan: result.payPlan || 'FULL',
       }
     );
     return {
@@ -2197,6 +2497,8 @@ async function book(user, tripId, body = {}) {
       bookingId: result.booking.id,
       status: 'PENDING_PAYMENT',
       fare: result.booking.fare,
+      chargeNow,
+      amountDue: round2(Math.max(0, result.booking.fare - chargeNow)),
       ...order,
     };
   }
@@ -2253,6 +2555,100 @@ async function claimCouponTx(tx, couponId) {
   if (!claimed.count) throw bad('Coupon usage limit reached', 409);
 }
 
+async function confirmCharterBalancePayment(payment, booking, user) {
+  const prepaid = require('./prepaidPayService');
+  if (!booking.charterExclusive) {
+    await prepaid.refundCaptured({ payment, amount: payment.amount, notes: 'Not a charter booking' });
+    throw bad('This payment cannot be applied', 409);
+  }
+  if (charterDue(booking) <= 0.009) return bookingView(booking.id, user);
+  const due = charterDue(booking);
+  if (round2(payment.amount) + 0.009 < due) {
+    await prepaid.refundCaptured({ payment, amount: payment.amount, notes: 'Charter balance amount mismatch' });
+    throw bad('Payment amount does not match the remaining fare', 409);
+  }
+  const updated = await prisma.routeBooking.update({
+    where: { id: booking.id },
+    data: {
+      amountPaid: round2(booking.fare),
+      amountDue: 0,
+      balanceMethod: 'UPI',
+      balanceRazorpayPaymentId: payment.razorpayPaymentId || null,
+    },
+  });
+  await prisma.$transaction(async (tx) => {
+    await prepaid.postPrepaidCapture(tx, {
+      bookingId: updated.id,
+      fare: payment.amount,
+      code: `${updated.code}-BAL`,
+      ref: `${updated.id}:BAL`,
+    });
+  });
+  const trip = await prisma.routeTrip.findUnique({
+    where: { id: updated.tripId },
+    include: { driver: true },
+  });
+  if (trip && updated.status === 'COMPLETED' && trip.status === 'COMPLETED') {
+    await prisma.$transaction((tx) => releaseTx(tx, trip, updated));
+  }
+  return bookingView(updated.id, user);
+}
+
+/** Passenger pays the remaining charter fare (Wallet or UPI). Cash is collected by the partner. */
+async function payCharterBalance(user, id, body = {}) {
+  const booking = await ownBooking(user, id);
+  if (!booking.charterExclusive) throw bad('This booking has no remaining charter fare', 409);
+  if (!['CONFIRMED', 'BOARDED', 'COMPLETED'].includes(booking.status)) {
+    throw bad('This booking can no longer be paid', 409);
+  }
+  const due = charterDue(booking);
+  if (!(due > 0.009)) return bookingView(booking.id, user);
+  const pay = String(body.paymentMethod || 'WALLET').toUpperCase();
+  if (pay === 'WALLET') {
+    await prisma.$transaction(async (tx) => {
+      const row = await tx.routeBooking.findUnique({ where: { id: booking.id } });
+      const left = charterDue(row);
+      if (!(left > 0.009)) return;
+      await walletTx(tx, user.id, -left, {
+        type: 'RIDE_DEBIT',
+        reference: `RBB:${row.id}`,
+        notes: `Remaining fare · ${row.code}`,
+      });
+      await tx.routeBooking.update({
+        where: { id: row.id },
+        data: { amountPaid: round2(row.fare), amountDue: 0, balanceMethod: 'WALLET' },
+      });
+    });
+    const fresh = await prisma.routeBooking.findUnique({ where: { id: booking.id } });
+    const trip = await prisma.routeTrip.findUnique({
+      where: { id: booking.tripId },
+      include: { driver: true },
+    });
+    if (fresh && trip && fresh.status === 'COMPLETED' && trip.status === 'COMPLETED') {
+      await prisma.$transaction((tx) => releaseTx(tx, trip, fresh));
+    }
+    return bookingView(booking.id, user);
+  }
+  if (pay === 'UPI') {
+    const prepaid = require('./prepaidPayService');
+    const order = await prepaid.createPrepaidOrder(
+      user.id,
+      due,
+      prepaid.ROUTE_PREPAID,
+      booking.id,
+      { kind: 'CHARTER_BALANCE', chargeNow: due }
+    );
+    return {
+      needsPayment: true,
+      bookingId: booking.id,
+      fare: due,
+      chargeNow: due,
+      ...order,
+    };
+  }
+  throw bad('Pay the remaining fare with Wallet or UPI. Cash is collected by the partner.', 400, 'PREPAID_REQUIRED');
+}
+
 /** After Razorpay capture: lock seats (or waitlist) and hold the prepaid UPI fare. */
 async function confirmPrepaidBooking(payment) {
   const prepaid = require('./prepaidPayService');
@@ -2264,6 +2660,10 @@ async function confirmPrepaidBooking(payment) {
   if (!booking || !user?.customer) {
     await prepaid.refundCaptured({ payment, amount: payment.amount, notes: 'Booking missing after pay' });
     throw bad('Booking not found', 404, 'NOT_FOUND');
+  }
+  const payloadEarly = payment.payload && typeof payment.payload === 'object' ? payment.payload : {};
+  if (payloadEarly.kind === 'CHARTER_BALANCE') {
+    return confirmCharterBalancePayment(payment, booking, user);
   }
   if (['CONFIRMED', 'WAITLIST', 'BOARDED', 'COMPLETED'].includes(booking.status) && booking.paymentStatus === 'HELD') {
     return bookingView(booking.id, user);
@@ -2312,25 +2712,28 @@ async function confirmPrepaidBooking(payment) {
       }
 
       await claimCouponTx(tx, payload.couponId);
+      const chargeNow = round2(payload.chargeNow || payment.amount || row.fare);
       const updated = await tx.routeBooking.update({
         where: { id: row.id },
         data: {
           status: next,
           paymentStatus: 'HELD',
           razorpayPaymentId: payment.razorpayPaymentId,
+          amountPaid: chargeNow,
+          amountDue: round2(Math.max(0, Number(row.fare) - chargeNow)),
         },
       });
-      await prepaid.postPrepaidCapture(tx, { bookingId: updated.id, fare: updated.fare, code: updated.code });
+      await prepaid.postPrepaidCapture(tx, { bookingId: updated.id, fare: chargeNow, code: updated.code });
       return { booking: updated, trip, already: false };
     });
   } catch (e) {
     await prisma.routeBooking.updateMany({
       where: { id: booking.id, status: 'PENDING_PAYMENT' },
-      data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledBy: 'SYSTEM', cancelReason: 'Payment captured but seats unavailable', paymentStatus: 'REFUNDED', refundAmt: booking.fare },
+      data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledBy: 'SYSTEM', cancelReason: 'Payment captured but seats unavailable', paymentStatus: 'REFUNDED', refundAmt: payment.amount },
     });
     await prepaid.refundBookingHold(
       { ...booking, razorpayPaymentId: payment.razorpayPaymentId, paymentMethod: 'UPI' },
-      booking.fare,
+      payment.amount,
       'Seats unavailable after payment'
     );
     throw e;
@@ -2385,14 +2788,15 @@ async function expirePendingPayments() {
 }
 
 function refundFor(booking, boardAt, rules) {
-  if (booking.status === 'WAITLIST') return { refund: booking.fare, pct: 100, fee: 0, label: 'Waitlisted bookings get a full refund' };
+  const paid = charterPaid(booking);
+  if (booking.status === 'WAITLIST') return { refund: paid, pct: 100, fee: 0, label: 'Waitlisted bookings get a full refund' };
   const hours = (new Date(boardAt).getTime() - Date.now()) / 3600000;
   const rule = (Array.isArray(rules) ? rules : [])
     .slice()
     .sort((a, b) => b.minHours - a.minHours)
     .find((r) => hours >= Number(r.minHours));
   if (!rule) return { refund: 0, pct: 0, fee: 0, label: 'No refund this close to departure' };
-  const refund = Math.max(0, round2((booking.fare * Number(rule.refundPct)) / 100 - Number(rule.fee || 0)));
+  const refund = Math.max(0, round2((paid * Number(rule.refundPct)) / 100 - Number(rule.fee || 0)));
   return {
     refund,
     pct: Number(rule.refundPct),
@@ -2468,7 +2872,7 @@ async function cancelBooking(user, id, { reason } = {}) {
       }
     }
     // The cancellation fee stays with the platform; the non-refunded share goes to the partner
-    const partnerShare = unpaid ? 0 : round2((booking.fare * (100 - r.pct)) / 100);
+    const partnerShare = unpaid ? 0 : round2((charterPaid(booking) * (100 - r.pct)) / 100);
     if (partnerShare > 0) {
       await releaseTx(tx, trip, booking, partnerShare);
     } else if (!unpaid) {
@@ -2550,7 +2954,7 @@ async function passengerReportPartnerNoShow(user, id, { lat, lng } = {}) {
   const unpaid =
     isUnpaidParcel(mine) ||
     (mine.paymentStatus === 'PENDING' && ['CASH', 'UPI'].includes(mine.paymentMethod));
-  const refundAmt = unpaid ? 0 : Number(mine.fare) || 0;
+  const refundAmt = unpaid ? 0 : charterPaid(mine);
 
   const out = await prisma.$transaction(async (tx) => {
     const locked = await lockTrip(tx, mine.tripId);
@@ -2708,6 +3112,7 @@ async function bookingView(id, user) {
   }
   return {
     ...safeBooking,
+    ...charterMoneyView(booking),
     boardingOtp:
       !asReceiver && ['CONFIRMED', 'BOARDED'].includes(booking.status) ? booking.boardingOtp : null,
     receiverCode:
@@ -2841,6 +3246,9 @@ async function myBookings(user) {
       },
       from,
       to,
+      requestedPickupAt: b.requestedPickupAt || null,
+      ...charterMoneyView(b),
+      charterExclusive: Boolean(b.charterExclusive),
     };
   });
 }
@@ -3065,7 +3473,7 @@ async function depart(user, id, seq) {
           paymentStatus: postpaidPending ? 'CANCELLED' : 'REFUNDED',
         },
       });
-      if (!postpaidPending) await refundTx(tx, b, b.fare, `Waitlist refund · ${locked.tripNumber} · ${b.code}`);
+      if (!postpaidPending) await refundTx(tx, b, charterPaid(b) || b.fare, `Waitlist refund · ${locked.tripNumber} · ${b.code}`);
     }
     const shouldNotify = delayMin >= 15 && delayMin - locked.delayNotifiedMin >= 10;
     await tx.routeTrip.update({ where: { id }, data: { delayMin, ...(shouldNotify && { delayNotifiedMin: delayMin }) } });
@@ -4227,9 +4635,11 @@ async function partnerCharterInbox(user) {
       scheduleId: b.trip.scheduleId || null,
       vehicle: b.trip.vehicle?.category?.name,
       passenger: {
-        name: b.customer?.user?.name || 'Passenger',
-        phone: b.customer?.user?.phone || null,
+        name: b.riderName || b.customer?.user?.name || 'Passenger',
+        phone: b.riderPhone || b.customer?.user?.phone || null,
       },
+      riderName: b.riderName || null,
+      riderPhone: b.riderPhone || null,
     };
   });
 }
@@ -4237,6 +4647,11 @@ async function partnerCharterInbox(user) {
 module.exports = {
   istDayRange,
   band,
+  parcelFare,
+  parcelDetourCharge,
+  quotedParcelFare,
+  isFlexibleParcelCategory,
+  parcelMatchRadiusKm,
   legUsage,
   availability,
   refundFor,
@@ -4264,6 +4679,7 @@ module.exports = {
   tripForPassenger,
   book,
   confirmPrepaidBooking,
+  payCharterBalance,
   cancelPreview,
   cancelBooking,
   passengerReportPartnerNoShow,

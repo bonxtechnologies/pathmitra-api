@@ -12,6 +12,7 @@ const outbox = require('./outboxService');
 const { haversineKm } = require('../lib/geo');
 const routeTripService = require('./routeTripService');
 const { appError } = require('../lib/i18n');
+const { parseGuestRider } = require('../lib/guestRider');
 
 const bad = (message, status = 400, code = null) => {
   if (code) return appError(code, status, null, message);
@@ -501,6 +502,8 @@ async function matchTrips(user, q = {}) {
   const categorySlug = q.categorySlug ? String(q.categorySlug).toLowerCase() : null;
   const excludeBus =
     q.excludeBus === true || q.excludeBus === 'true' || q.excludeBus === '1' || q.excludeBus === 1;
+  const kind = String(q.kind || '').toUpperCase() === 'PARCEL' ? 'PARCEL' : 'SEAT';
+  const weight = Math.max(0.5, Number(q.weightKg) || 1);
   const { start, end } = routeTripService.istDayRange(q.date || ymdFromDate(new Date()));
   const boardR = Number(s.boardRadiusKm) || 8;
   const flexR = Number(s.flexiblePinRadiusKm) || 3;
@@ -526,10 +529,19 @@ async function matchTrips(user, q = {}) {
     const slug = String(t.vehicle?.category?.slug || '').toLowerCase();
     const catName = String(t.vehicle?.category?.name || '').toLowerCase();
     if (excludeBus && (slug === 'bus' || slug.includes('bus') || catName.includes('bus'))) continue;
-    if (categorySlug && slug !== categorySlug && !slug.includes(categorySlug)) continue;
+    const isTruck = slug.includes('truck') || catName.includes('truck');
+    // Trucks are whole-vehicle cargo only — never shared-seat join or parcel hail.
+    if (isTruck && (kind === 'PARCEL' || !wholeVehicle)) continue;
+    if (categorySlug === 'truck') {
+      if (!isTruck) continue;
+    } else if (categorySlug && slug !== categorySlug && !slug.includes(categorySlug)) continue;
     if (t.womenOnly && user?.customer?.gender !== 'FEMALE') continue;
     if (seatingType && !seatingTypeMatches(t.vehicle?.seatingType, seatingType)) continue;
-    const radius = isFlexibleCategory(slug, s) ? Math.max(boardR, flexR) : boardR;
+    const radius = kind === 'PARCEL'
+      ? routeTripService.parcelMatchRadiusKm(slug, s)
+      : isFlexibleCategory(slug, s)
+        ? Math.max(boardR, flexR)
+        : boardR;
     const stretch = bestStretch(t, from, to, radius);
     if (!stretch) continue;
     const boardAt = new Date(stretch.a.scheduledAt).getTime();
@@ -539,7 +551,17 @@ async function matchTrips(user, q = {}) {
     if (!isLive && (boardAt < start.getTime() || boardAt >= end.getTime())) continue;
     if (isLive && (new Date(t.departAt) < start || new Date(t.departAt) >= end)) continue;
     const avail = availability(t, stretch.a.seq, stretch.b.seq);
-    if (wholeVehicle) {
+    if (kind === 'PARCEL') {
+      if (!t.acceptParcels) continue;
+      if ((avail.parcelKgLeft || 0) < weight) continue;
+      const detour = routeTripService.parcelDetourCharge({
+        walkA: stretch.walkA,
+        walkB: stretch.walkB,
+        categorySlug: slug,
+        s,
+      });
+      if (!detour.offered) continue;
+    } else if (wholeVehicle) {
       // Instant charter: only show vehicles that are fully free on this stretch.
       if (avail.seatsLeft < Number(t.seatsTotal || 0)) continue;
     } else if (accommodation === 'STANDING') {
@@ -552,13 +574,41 @@ async function matchTrips(user, q = {}) {
   const ratings = await routeTripService.partnerRatings(staged.map((x) => x.t.driverId));
   const results = staged.map(({ t, stretch }) => {
     const r = ratings[t.driverId] || {};
-    return publicTripCard(t, stretch, s, {
+    const card = publicTripCard(t, stretch, s, {
       reveal: false,
       showPlate: wholeVehicle,
       rating: r.rating,
       ratingCount: r.ratingCount,
       routeTrips: r.routeTrips,
     });
+    if (kind !== 'PARCEL') return card;
+    const slug = String(t.vehicle?.category?.slug || '').toLowerCase();
+    const stretchKm = roadKm(stretch.a, stretch.b, s);
+    const detour = routeTripService.parcelDetourCharge({
+      walkA: stretch.walkA,
+      walkB: stretch.walkB,
+      categorySlug: slug,
+      s,
+    });
+    const base = routeTripService.parcelFare(stretchKm, weight, s);
+    const total = routeTripService.quotedParcelFare(stretchKm, weight, detour, s);
+    return {
+      ...card,
+      acceptParcels: Boolean(t.acceptParcels),
+      parcelKgLeft: availability(t, stretch.a.seq, stretch.b.seq).parcelKgLeft,
+      parcelFare: total,
+      parcelDetourSurcharge: detour.extraFare,
+      parcelDetourKm: detour.extraKm,
+      fare: {
+        ...card.fare,
+        publishedPerSeat: total,
+        systemPerSeat: total,
+        parcelFare: total,
+        parcelBaseFare: base,
+        detourSurcharge: detour.extraFare,
+        detourKm: detour.extraKm,
+      },
+    };
   });
   return {
     matches: results.sort((a, b) => new Date(a.from.eta) - new Date(b.from.eta)).slice(0, 50),
@@ -734,6 +784,7 @@ async function createRequest(user, body = {}) {
   assertAskInBand(ask, sysFare, s);
 
   const pins = assertPinRules(trip, body, { a: A, b: B }, s);
+  const rider = parseGuestRider(body);
   const ttl = Math.max(5, Number(s.requestTtlMin) || 30);
   const dateYmd = ymdFromDate(trip.departAt);
   let intentId = body.intentId ? String(body.intentId) : null;
@@ -758,6 +809,8 @@ async function createRequest(user, body = {}) {
       askFare: ask,
       paymentMethod,
       ...pins,
+      riderName: rider.riderName,
+      riderPhone: rider.riderPhone,
       message: body.message ? String(body.message).slice(0, 200) : null,
       initiatedBy: 'PASSENGER',
       expiresAt: new Date(Date.now() + ttl * 60000),
@@ -917,8 +970,13 @@ async function requestView(id, user, { reveal } = {}) {
       : { label: B?.name, approx: true },
     trip: card,
     passenger: unlocked
-      ? { name: r.customer.user?.name || 'Passenger', phone: r.customer.user?.phone || null }
-      : { name: 'Passenger', phone: null },
+      ? {
+          name: r.riderName || r.customer.user?.name || 'Passenger',
+          phone: r.riderPhone || r.customer.user?.phone || null,
+        }
+      : { name: r.riderName || 'Passenger', phone: null },
+    riderName: r.riderName || null,
+    bookedByName: r.riderName ? r.customer.user?.name || null : null,
     partner: unlocked
       ? { name: r.trip.driver.user?.name || 'Partner', phone: r.trip.driver.user?.phone || null }
       : { name: 'Partner', phone: null },
@@ -1005,7 +1063,10 @@ async function myRequests(user, { role } = {}) {
       durationMin,
       vehicle: r.trip.vehicle?.category?.name,
       vehicleSlug: r.trip.vehicle?.category?.slug || null,
-      passenger: r.status === 'ACCEPTED' ? { name: r.customer.user?.name || 'Passenger' } : { name: 'Passenger' },
+      passenger:
+        r.status === 'ACCEPTED'
+          ? { name: r.riderName || r.customer.user?.name || 'Passenger' }
+          : { name: r.riderName || 'Passenger' },
     };
   });
 }
@@ -1067,6 +1128,8 @@ async function finalizeAccept(r, user) {
         commissionPct: Number(s.commissionPct) || 0,
         status: 'CONFIRMED',
         boardingOtp: otp4(),
+        riderName: r.riderName || null,
+        riderPhone: r.riderPhone || null,
         paymentMethod: pay,
         paymentStatus: 'HELD',
         ...(pay === 'UPI' ? { razorpayPaymentId: r.razorpayPaymentId } : {}),

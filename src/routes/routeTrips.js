@@ -170,6 +170,10 @@ router.get('/bookings/:id/cancel-preview', passenger, wrap(async (req, res) => {
   success(res, await routeTripService.cancelPreview(req.user, req.params.id));
 }));
 
+router.post('/bookings/:id/pay-balance', passenger, idempotency(false), wrap(async (req, res) => {
+  success(res, await routeTripService.payCharterBalance(req.user, req.params.id, req.body || {}), 'Remaining fare paid');
+}));
+
 router.post('/bookings/:id/cancel', passenger, wrap(async (req, res) => {
   const out = await routeTripService.cancelBooking(req.user, req.params.id, req.body || {});
   success(res, out, out.refund ? `Cancelled. ₹${out.refund} refunded to your original payment method.` : 'Cancelled');

@@ -49,6 +49,39 @@ test('parcels use weight capacity, not seats', () => {
   assert.equal(a.parcelKgLeft, 5);
 });
 
+test('bike parcel within 500 m has no detour surcharge', () => {
+  const s = DEFAULTS.routeTrips;
+  const d = svc.parcelDetourCharge({ walkA: 0.4, walkB: 0.3, categorySlug: 'bike', s });
+  assert.equal(d.offered, true);
+  assert.equal(d.extraFare, 0);
+  assert.equal(svc.quotedParcelFare(4, 2, d, s), svc.parcelFare(4, 2, s));
+});
+
+test('bike parcel farther than 500 m is offered with extra charge', () => {
+  const s = DEFAULTS.routeTrips;
+  const d = svc.parcelDetourCharge({ walkA: 1.2, walkB: 0.4, categorySlug: 'auto', s });
+  assert.equal(d.offered, true);
+  assert.ok(d.extraKm > 0);
+  assert.ok(d.extraFare > 0);
+  assert.equal(svc.quotedParcelFare(4, 2, d, s), svc.parcelFare(4, 2, s) + d.extraFare);
+});
+
+test('bike parcel beyond max detour is not offered', () => {
+  const s = DEFAULTS.routeTrips;
+  const d = svc.parcelDetourCharge({ walkA: 3.4, walkB: 0.2, categorySlug: 'bike', s });
+  assert.equal(d.offered, false);
+});
+
+test('car and bus parcels stay stop-based with no detour surcharge', () => {
+  const s = DEFAULTS.routeTrips;
+  const car = svc.parcelDetourCharge({ walkA: 2, walkB: 1.5, categorySlug: 'car', s });
+  const bus = svc.parcelDetourCharge({ walkA: 4, walkB: 3, categorySlug: 'bus', s });
+  assert.equal(car.extraFare, 0);
+  assert.equal(bus.extraFare, 0);
+  assert.equal(car.offered, true);
+  assert.equal(bus.offered, true);
+});
+
 test('fare band follows the per-km rate with a minimum fare', () => {
   const s = DEFAULTS.routeTrips;
   const b = svc.band(100, s);
@@ -59,12 +92,20 @@ test('fare band follows the per-km rate with a minimum fare', () => {
 
 test('refunds follow the hours-before-boarding rules', () => {
   const rules = DEFAULTS.routeTrips.refundRules;
-  const booking = { fare: 200, status: 'CONFIRMED' };
+  const booking = { fare: 200, status: 'CONFIRMED', paymentStatus: 'HELD' };
   const at = (h) => new Date(Date.now() + h * 3600000);
   assert.equal(svc.refundFor(booking, at(24), rules).refund, 190);
   assert.equal(svc.refundFor(booking, at(5), rules).refund, 100);
   assert.equal(svc.refundFor(booking, at(1), rules).refund, 0);
-  assert.equal(svc.refundFor({ fare: 200, status: 'WAITLIST' }, at(0.5), rules).refund, 200);
+  assert.equal(svc.refundFor({ fare: 200, status: 'WAITLIST', paymentStatus: 'HELD' }, at(0.5), rules).refund, 200);
+  assert.equal(
+    svc.refundFor(
+      { fare: 200, amountPaid: 40, depositPct: 20, paymentStatus: 'HELD', status: 'CONFIRMED' },
+      at(24),
+      rules
+    ).refund,
+    30
+  );
 });
 
 test('owners have every permission; admins only what was ticked', () => {

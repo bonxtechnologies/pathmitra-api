@@ -71,7 +71,9 @@ function isRouteTripRequired(trip, safety) {
 
 function gate(ride, safety) {
   const required = isRequired(ride, safety);
-  const passengerReady = Boolean(ride.passengerSelfieUrl);
+  // Booker is not in the car, so their selfie would not identify the rider.
+  const bookedForOther = Boolean(ride?.riderPhone);
+  const passengerReady = bookedForOther ? true : Boolean(ride.passengerSelfieUrl);
   const partnerReady = Boolean(ride.partnerSelfieUrl);
   return {
     required,
@@ -89,7 +91,8 @@ function routeGate(trip, booking, safety) {
   const partnerReady = Boolean(trip?.partnerSelfieUrl);
   const isSeat = !booking || booking.kind === 'SEAT';
   const hasPassenger = Boolean(booking?.customerId);
-  const passengerNeeded = required && isSeat && hasPassenger && booking.source !== 'OFFLINE';
+  const passengerNeeded =
+    required && isSeat && hasPassenger && booking.source !== 'OFFLINE' && !booking.riderPhone;
   const passengerReady = passengerNeeded ? Boolean(booking.passengerSelfieUrl) : true;
   return {
     required,

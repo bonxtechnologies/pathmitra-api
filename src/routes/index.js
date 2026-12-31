@@ -139,7 +139,7 @@ async function buildAppConfig() {
     : [...new Set([...pointCities, ...driverCities].map((r) => r.city?.trim()).filter(Boolean))].sort();
 
   const services = categories
-    .filter((c) => c.slug !== 'bus')
+    .filter((c) => c.slug !== 'bus' && !String(c.slug || '').includes('truck'))
     .map((c) => ({
       slug: c.slug,
       name: c.name,

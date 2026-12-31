@@ -23,6 +23,10 @@ const DEFAULTS = {
     parcelBase: 40,
     parcelPerKg: 10,
     parcelPerKm: 0.6,
+    /** Bike/Auto/E-Rick: first this many km from the stop/route are included in the parcel fare */
+    parcelFreeDetourKm: 0.5,
+    /** Bike/Auto/E-Rick: still offered up to this km from the stop; extra km beyond parcelFreeDetourKm is charged */
+    parcelDetourMaxKm: 3,
     maxSeats: 12,
     maxStops: 10,
     publishDaysAhead: 14,
